@@ -3435,6 +3435,11 @@ void server::start_stdio(int in_fd, int out_fd) {
 }
 
 void server::start_stdio_impl(int in_fd, int out_fd) {
+    // The whole transport runs on this thread: the reader, the inline
+    // notification handlers, and the teardown cleanup hooks. Marking the
+    // thread means a stop() raised from any of those takes the deferred
+    // path instead of waiting for a shutdown that joins this very thread.
+    server_thread_scope scope(this);
     // One server, one transport: refuse while the HTTP side runs or a
     // shutdown is underway. start() refuses while this runs (running_).
     // Plain reads, matching start()'s contract for concurrent callers.
@@ -3695,6 +3700,10 @@ void server::stdio_handle_frame(const std::string& line) {
     // become ready, not in request order, like the HTTP transport.
     try {
         thread_pool_.enqueue([this, req]() {
+            // Like the HTTP pool tasks: this runs server code, so stop()
+            // raised from inside it must defer instead of waiting for a
+            // shutdown that joins this worker.
+            server_thread_scope scope(this);
             // Drop work that never started, like the legacy transport does.
             if (!running_) {
                 return;

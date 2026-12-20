@@ -1041,6 +1041,125 @@ TEST_F(StdioTest, StartRefusedWhileStdioRuns) {
     EXPECT_TRUE(ping.contains("result"));
 }
 
+// ---------------------------------------------------------------------------
+// stop() raised from stdio callbacks: every one of those threads runs server
+// code, so stop() from inside it must defer to its own thread instead of
+// waiting for a shutdown that joins the caller.
+// ---------------------------------------------------------------------------
+
+TEST_F(StdioTest, StopFromToolHandlerDoesNotDeadlock) {
+    srv_ = make_server();
+    cleanup_calls_ = 0;
+    cleanup_sid_.clear();
+    srv_->register_session_cleanup(
+        "stdio-test", [this](const std::string& sid) {
+            std::lock_guard<std::mutex> lock(cleanup_mutex_);
+            cleanup_sid_ = sid;
+            ++cleanup_calls_;
+        });
+    // The tool stops the server from its pool worker. An inline stop() here
+    // would run stop_impl on the worker, whose done-future wait needs the
+    // reader's teardown, whose wait_idle waits for this very worker.
+    auto stopper = tool_builder("stopper")
+        .with_description("Stops the server")
+        .build();
+    srv_->register_tool(stopper, [this](const json&, const std::string&) -> json {
+        srv_->stop();
+        return json::array({{{"type", "text"}, {"text", "stopped"}}});
+    });
+    run_stdio();
+    wait_stdio_active();
+    handshake();
+
+    write_frame(rpc_frame(1, "tools/call",
+                          {{"name", "stopper"}, {"arguments", json::object()}}));
+
+    // The deferred stop lets the task finish, so the reply still reaches the
+    // wire before the transport goes down; then both returns are bounded.
+    const json reply = read_frame();
+    EXPECT_EQ(1, reply.value("id", 0));
+    EXPECT_TRUE(reply.contains("result")) << reply.dump();
+    EXPECT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(2)))
+        << "start_stdio did not return after stop() from a tool handler";
+    {
+        std::lock_guard<std::mutex> lock(cleanup_mutex_);
+        EXPECT_EQ(1, cleanup_calls_);
+        EXPECT_EQ("stdio", cleanup_sid_);
+    }
+    expect_quiet(100);
+}
+
+TEST_F(StdioTest, StopFromNotificationHandlerDoesNotDeadlock) {
+    srv_ = make_server();
+    cleanup_calls_ = 0;
+    cleanup_sid_.clear();
+    srv_->register_session_cleanup(
+        "stdio-test", [this](const std::string& sid) {
+            std::lock_guard<std::mutex> lock(cleanup_mutex_);
+            cleanup_sid_ = sid;
+            ++cleanup_calls_;
+        });
+    // Notifications run inline on the reader thread, so a stop() here runs
+    // on that same thread: inline it would wait for a teardown only this
+    // thread can perform.
+    srv_->register_notification("test/stop", [this](const json&, const std::string&) {
+        srv_->stop();
+    });
+    run_stdio();
+    wait_stdio_active();
+
+    write_frame(notify_frame("test/stop"));
+
+    EXPECT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(2)))
+        << "start_stdio did not return after stop() from a notification handler";
+    {
+        std::lock_guard<std::mutex> lock(cleanup_mutex_);
+        EXPECT_EQ(1, cleanup_calls_);
+        EXPECT_EQ("stdio", cleanup_sid_);
+    }
+    expect_quiet(100);
+}
+
+TEST_F(StdioTest, StopFromCleanupHookAtEofDoesNotDeadlock) {
+    srv_ = make_server();
+    cleanup_calls_ = 0;
+    cleanup_sid_.clear();
+    // The cleanup hook runs inside the reader's own teardown. On the EOF
+    // path an inline stop() there waits for a done-future only this thread
+    // sets; the deferred path hands shutdown to its own thread.
+    srv_->register_session_cleanup(
+        "stdio-test", [this](const std::string& sid) {
+            {
+                std::lock_guard<std::mutex> lock(cleanup_mutex_);
+                cleanup_sid_ = sid;
+                ++cleanup_calls_;
+            }
+            srv_->stop();
+        });
+    run_stdio();
+    wait_stdio_active();
+
+    write_frame(rpc_frame(1, "ping"));
+    close_input();
+
+    // EOF drains the ping, teardown runs the hook, whose stop() defers, and
+    // the transport still returns with the session closed exactly once.
+    const json ping = read_frame();
+    EXPECT_EQ(1, ping.value("id", 0));
+    EXPECT_TRUE(ping.contains("result"));
+    EXPECT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(2)))
+        << "start_stdio did not return after stop() from a cleanup hook";
+    {
+        std::lock_guard<std::mutex> lock(cleanup_mutex_);
+        EXPECT_EQ(1, cleanup_calls_);
+        EXPECT_EQ("stdio", cleanup_sid_);
+    }
+    expect_quiet(100);
+}
+
 } // namespace
 
 #endif  // !_WIN32
