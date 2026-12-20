@@ -152,7 +152,7 @@ TEST_F(LifecycleTest, ThrowingOpenHookReleasesInitializeReservation) {
         EXPECT_FALSE(res->has_header("Mcp-Session-Id"));
         EXPECT_TRUE(srv->get_sessions().empty());
     }
-    srv->register_session_open("test", {});
+    srv->register_session_open("test", session_open_handler{});
     auto valid = initialize();
     ASSERT_TRUE(valid);
     EXPECT_EQ(200, valid->status);

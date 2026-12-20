@@ -1254,21 +1254,42 @@ TEST(Authentication, ValidBearerTokenAuthorizesSessionRequests) {
 }
 
 TEST(Authentication, RefreshedBearerTokenAuthorizesExistingSession) {
-    AuthServer s([](const std::string& token, const std::string&) {
-        return token == "good" || token == "other";
+    // A refreshed access token is a different string but the same principal:
+    // the detailed handler reports the principal, and the session stays
+    // reachable across the refresh. (With the simple bool handler the binding
+    // is the literal token and a refreshed token would lose the session.)
+    int port = next_port();
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    conf.name = "AuthServer";
+    server srv(conf);
+    srv.set_detailed_auth_handler([](const std::string& token, const std::string&) {
+        if (token == "good" || token == "other") {
+            return auth_result::allow("user-1");
+        }
+        return auth_result::reject();
     });
-    auto [sid, _] = mcp_initialize(*s.cli, "/mcp",
+    srv.start(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(2);
+    cli.set_read_timeout(5);
+
+    auto [sid, _] = mcp_initialize(cli, "/mcp",
                                    {{"Authorization", "Bearer good"}});
     ASSERT_FALSE(sid.empty());
 
     json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
-    auto switched = mcp_post(*s.cli, "/mcp", ping, sid,
+    auto switched = mcp_post(cli, "/mcp", ping, sid,
                              {{"Authorization", "Bearer other"}});
     EXPECT_EQ(switched["_status"], 200);
 
-    auto original = mcp_post(*s.cli, "/mcp", ping, sid,
+    auto original = mcp_post(cli, "/mcp", ping, sid,
                              {{"Authorization", "Bearer good"}});
     EXPECT_EQ(original["_status"], 200);
+
+    srv.stop();
 }
 
 TEST(Authentication, LegacyFailureIncludesCorsHeaders) {
@@ -1320,6 +1341,455 @@ TEST(Authentication, DetailedHandlerReturnsScopeChallenge) {
 
     srv.stop();
 }
+
+// ===========================================================================
+// Session principal binding (P04)
+//
+// A session must answer only to the caller that created it: a request whose
+// credentials do not match the session's binding is answered exactly like a
+// request for an unknown session, and it must not count as activity. The
+// pre-fix failures these tests guard against are kept in
+// docs/plans/reports/P04-fail-before.txt.
+// ===========================================================================
+namespace {
+
+// Auth flavours for the principal tests:
+//  - detailed: tok-a and tok-a2 authenticate as principal "alice", tok-b as
+//    "bob"; anything else is rejected.
+//  - simple: a bool handler accepting "good"/"other" — no principals, so the
+//    server falls back to binding the literal token.
+//  - none: no auth handler at all; sessions stay unbound.
+enum class probe_auth { detailed, simple, none };
+
+struct PrincipalProbeServer {
+    std::unique_ptr<server> srv;
+    std::unique_ptr<httplib::Client> cli;
+    int port;
+
+    explicit PrincipalProbeServer(unsigned int session_timeout = 0,
+                                  bool legacy = true,
+                                  probe_auth auth = probe_auth::detailed) {
+        port = next_port();
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port;
+        conf.name = "PrincipalProbe";
+        conf.enable_legacy_sse_transport = legacy;
+        conf.session_timeout = session_timeout;
+        srv = std::make_unique<server>(conf);
+        switch (auth) {
+        case probe_auth::detailed:
+            srv->set_detailed_auth_handler(
+                [](const std::string& token, const std::string&) {
+                    if (token == "tok-a" || token == "tok-a2") {
+                        return auth_result::allow("alice");
+                    }
+                    if (token == "tok-b") {
+                        return auth_result::allow("bob");
+                    }
+                    return auth_result::reject();
+                });
+            break;
+        case probe_auth::simple:
+            srv->set_auth_handler([](const std::string& token, const std::string&) {
+                return token == "good" || token == "other";
+            });
+            break;
+        case probe_auth::none:
+            break;
+        }
+        srv->start(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        cli = std::make_unique<httplib::Client>("127.0.0.1", port);
+        cli->set_connection_timeout(2);
+        cli->set_read_timeout(5);
+    }
+
+    ~PrincipalProbeServer() {
+        cli.reset();
+        if (srv) srv->stop();
+    }
+};
+
+httplib::Headers bearer(const std::string& token) {
+    return {{"Authorization", "Bearer " + token}};
+}
+
+}  // namespace
+
+TEST(SessionPrincipal, PostOnForeignSessionIsNotFound) {
+    PrincipalProbeServer s;
+    std::atomic<int> hits{0};
+    s.srv->register_method("probe/count", [&hits](const json&, const std::string&) {
+        ++hits;
+        return json::object();
+    });
+
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    httplib::Client bob("127.0.0.1", s.port);
+    bob.set_connection_timeout(2);
+    bob.set_read_timeout(5);
+    json req = {{"jsonrpc", "2.0"}, {"id", 7}, {"method", "probe/count"}};
+    auto res = mcp_post(bob, "/mcp", req, sid, bearer("tok-b"));
+
+    EXPECT_EQ(res.value("_status", 0), 404);
+    EXPECT_EQ(hits.load(), 0) << "the foreign request must not reach the method";
+
+    // The answer must be indistinguishable from the one an unknown session
+    // gets: same status, same body for the same request id.
+    auto unknown = mcp_post(bob, "/mcp", req,
+                            "00000000-0000-4000-8000-000000000000", bearer("tok-b"));
+    EXPECT_EQ(unknown.value("_status", 0), 404);
+    EXPECT_EQ(res.value("_body", json::object()),
+              unknown.value("_body", json::object()));
+}
+
+TEST(SessionPrincipal, GetOnForeignSessionIsNotFound) {
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    // Short read timeout: without binding the foreign GET opens a stream and
+    // never answers, so the client gives up instead of seeing a 404.
+    httplib::Client bob("127.0.0.1", s.port);
+    bob.set_connection_timeout(2);
+    bob.set_read_timeout(2);
+    auto res = bob.Get("/mcp", {{"Mcp-Session-Id", sid},
+                                {"Authorization", "Bearer tok-b"}});
+
+    ASSERT_TRUE(res) << "the foreign GET opened a stream instead of answering 404";
+    EXPECT_EQ(res->status, 404);
+}
+
+TEST(SessionPrincipal, DeleteOnForeignSessionIsNotFound) {
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    httplib::Client bob("127.0.0.1", s.port);
+    bob.set_connection_timeout(2);
+    bob.set_read_timeout(5);
+    auto del = bob.Delete("/mcp", {{"Mcp-Session-Id", sid},
+                                   {"Authorization", "Bearer tok-b"}});
+    ASSERT_TRUE(del);
+    EXPECT_EQ(del->status, 404);
+
+    // The owner must still be able to use (and still see) the session.
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+    auto ok = mcp_post(*s.cli, "/mcp", ping, sid, bearer("tok-a"));
+    EXPECT_EQ(ok.value("_status", 0), 200);
+    ASSERT_EQ(1u, s.srv->get_sessions().size());
+}
+
+TEST(SessionPrincipal, SecondTokenSamePrincipalKeepsSession) {
+    // tok-a2 is a different token string for the same principal — a refreshed
+    // access token. The binding is to the principal, so the session stays.
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+    auto refreshed = mcp_post(*s.cli, "/mcp", ping, sid, bearer("tok-a2"));
+    EXPECT_EQ(refreshed.value("_status", 0), 200);
+}
+
+TEST(SessionPrincipal, SimpleAuthHandlerBindsToken) {
+    // The simple bool handler carries no principal, so the server falls back
+    // to binding the literal token: a second accepted token is a foreign
+    // caller.
+    PrincipalProbeServer s(0, true, probe_auth::simple);
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("good"));
+    ASSERT_FALSE(sid.empty());
+
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+    auto foreign = mcp_post(*s.cli, "/mcp", ping, sid, bearer("other"));
+    EXPECT_EQ(foreign.value("_status", 0), 404);
+
+    auto owner = mcp_post(*s.cli, "/mcp", ping, sid, bearer("good"));
+    EXPECT_EQ(owner.value("_status", 0), 200);
+}
+
+TEST(SessionPrincipal, NoAuthConfiguredDoesNotBind) {
+    // With no auth handler there is no credential to bind to: every caller
+    // reaches every session. This is the pre-binding behaviour, kept as the
+    // default for hosts that do not configure auth.
+    PrincipalProbeServer s(0, true, probe_auth::none);
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp");
+    ASSERT_FALSE(sid.empty());
+
+    httplib::Client other("127.0.0.1", s.port);
+    other.set_connection_timeout(2);
+    other.set_read_timeout(5);
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+    auto res = mcp_post(other, "/mcp", ping, sid);
+    EXPECT_EQ(res.value("_status", 0), 200);
+}
+
+TEST(SessionPrincipal, SessionInfoCarriesPrincipal) {
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    std::string principal = "<unset>";
+    for (const auto& info : s.srv->get_sessions()) {
+        if (info.session_id == sid) principal = info.principal;
+    }
+    EXPECT_EQ(principal, "alice");
+
+    // The simple handler reports no principal: the binding is the raw token,
+    // and session_info reflects that.
+    PrincipalProbeServer simple(0, true, probe_auth::simple);
+    auto [sid2, _init2] = mcp_initialize(*simple.cli, "/mcp", bearer("good"));
+    ASSERT_FALSE(sid2.empty());
+
+    std::string simple_principal = "<unset>";
+    for (const auto& info : simple.srv->get_sessions()) {
+        if (info.session_id == sid2) simple_principal = info.principal;
+    }
+    EXPECT_EQ(simple_principal, "");
+}
+
+TEST(SessionPrincipal, OpenHookReceivesPrincipal) {
+    PrincipalProbeServer s;
+    std::mutex hook_mutex;
+    std::string one_arg_sid;
+    std::string two_arg_sid;
+    std::string two_arg_principal;
+    s.srv->register_session_open("one-arg", [&](const std::string& session_id) {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        one_arg_sid = session_id;
+    });
+    s.srv->register_session_open("two-arg",
+                                 [&](const std::string& session_id,
+                                     const std::string& principal) {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        two_arg_sid = session_id;
+        two_arg_principal = principal;
+    });
+
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    EXPECT_EQ(one_arg_sid, sid);
+    EXPECT_EQ(two_arg_sid, sid);
+    EXPECT_EQ(two_arg_principal, "alice");
+}
+
+TEST(SessionPrincipal, RejectedRequestsLeaveSessionStateUntouched) {
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    const auto before = s.srv->get_sessions();
+    ASSERT_EQ(1u, before.size());
+    // Cross a unix-second boundary so any touch would show up.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+    auto unauth = mcp_post(*s.cli, "/mcp", ping, sid);
+    EXPECT_EQ(unauth.value("_status", 0), 401);
+    auto foreign = mcp_post(*s.cli, "/mcp", ping, sid, bearer("tok-b"));
+    EXPECT_EQ(foreign.value("_status", 0), 404);
+
+    const auto after = s.srv->get_sessions();
+    ASSERT_EQ(1u, after.size());
+    EXPECT_EQ(before[0].session_id, after[0].session_id);
+    EXPECT_EQ(before[0].client_name, after[0].client_name);
+    EXPECT_EQ(before[0].client_version, after[0].client_version);
+    EXPECT_EQ(before[0].remote_addr, after[0].remote_addr);
+    EXPECT_EQ(before[0].protocol_version, after[0].protocol_version);
+    EXPECT_EQ(before[0].connected_at_unix, after[0].connected_at_unix);
+    EXPECT_EQ(before[0].last_seen_unix, after[0].last_seen_unix)
+        << "a rejected request must not count as activity";
+    EXPECT_EQ(before[0].tool_call_count, after[0].tool_call_count);
+    EXPECT_EQ(before[0].principal, after[0].principal);
+}
+
+TEST(SessionPrincipal, LegacyMessageOnForeignSessionIsNotFound) {
+    PrincipalProbeServer s;
+
+    // Learn the legacy endpoint the way a legacy client does: open /sse and
+    // read the endpoint event.
+    httplib::Client stream_cli("127.0.0.1", s.port);
+    stream_cli.set_read_timeout(10);
+    std::mutex stream_mutex;
+    std::string received;
+    bool stream_done = false;
+    std::thread reader([&] {
+        stream_cli.Get("/sse", bearer("tok-a"), [&](const char* data, size_t n) {
+            std::lock_guard<std::mutex> lock(stream_mutex);
+            received.append(data, n);
+            return !stream_done;
+        });
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        stream_done = true;
+    });
+
+    // Wait (bounded) for the endpoint event to arrive. The lock must be
+    // released while sleeping: holding it across the sleep starves the reader
+    // callback, which needs the same mutex to append.
+    std::string endpoint;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(stream_mutex);
+            const auto pos = received.find("/message?session_id=");
+            if (pos != std::string::npos) {
+                const auto eol = received.find("\r\n", pos);
+                if (eol != std::string::npos) {
+                    endpoint = received.substr(pos, eol - pos);
+                }
+            }
+        }
+        if (!endpoint.empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    if (!endpoint.empty()) {
+        // The session lives with the stream: both POSTs must run while it is
+        // still open. A non-ping method: on an unknown session the legacy
+        // path answers 404, while a ping would be silently accepted with 202.
+        json req = {{"jsonrpc", "2.0"}, {"id", 9}, {"method", "probe/legacy"}};
+        httplib::Client bob("127.0.0.1", s.port);
+        bob.set_connection_timeout(2);
+        bob.set_read_timeout(5);
+        auto foreign = mcp_post(bob, endpoint, req, "", bearer("tok-b"));
+        EXPECT_EQ(foreign.value("_status", 0), 404);
+        EXPECT_EQ(foreign.value("_body", json::object())["error"]["message"],
+                  "Session not found");
+
+        auto owner = mcp_post(*s.cli, endpoint, req, "", bearer("tok-a"));
+        EXPECT_EQ(owner.value("_status", 0), 202);
+    }
+
+    // Tear the stream down last, on every path: a joinable thread left
+    // running aborts the process, and dropping the connection closes the
+    // legacy session — both POSTs above need it open.
+    {
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        stream_done = true;
+    }
+    stream_cli.stop();
+    reader.join();
+    ASSERT_FALSE(endpoint.empty()) << "never received the legacy endpoint event";
+}
+
+TEST(SessionPrincipal, ForeignRequestDoesNotKeepSessionAlive) {
+    // session_timeout=2 and the maintenance pass runs every second: after the
+    // fix Alice's session must expire even while Bob hammers it, because none
+    // of his requests may count as activity.
+    PrincipalProbeServer s(2, false);
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    httplib::Client bob("127.0.0.1", s.port);
+    bob.set_connection_timeout(2);
+    bob.set_read_timeout(5);
+    json ping = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int foreign_answers = 0;
+    int unexpected = 0;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2800)) {
+        auto res = mcp_post(bob, "/mcp", ping, sid, bearer("tok-b"));
+        ++foreign_answers;
+        if (res.value("_status", 0) != 404) ++unexpected;
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    EXPECT_EQ(unexpected, 0) << foreign_answers << " foreign POSTs sent";
+
+    // The reaper must catch the idle session despite Bob's traffic.
+    bool gone = false;
+    const auto give_up =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1700);
+    while (std::chrono::steady_clock::now() < give_up) {
+        bool found = false;
+        for (const auto& info : s.srv->get_sessions()) {
+            if (info.session_id == sid) found = true;
+        }
+        if (!found) {
+            gone = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(gone)
+        << "the session survived a foreign request storm past the idle timeout";
+}
+
+// ===========================================================================
+// Session id logging
+// ===========================================================================
+#ifndef _WIN32
+TEST(SessionLogs, FullSessionIdNeverLogged) {
+    // Session ids reach the logs truncated to their first 8 characters, so
+    // a log reader cannot lift a usable id out of them. Capture the server's
+    // stderr through a pipe and exercise both an INFO and a WARNING site
+    // that print the id.
+    set_log_level(log_level::info);
+
+    int pipe_fds[2];
+    ASSERT_EQ(0, pipe(pipe_fds));
+    const int saved_fd2 = dup(2);
+    ASSERT_GE(saved_fd2, 0);
+    ASSERT_NE(-1, dup2(pipe_fds[1], 2));  // returns the new fd, not 0
+    close(pipe_fds[1]);  // fd 2 keeps the only remaining write reference
+
+    // Restores fd 2 even when a request below fails. Its scope must end
+    // before the drain: EOF on the pipe needs every write reference gone,
+    // and fd 2 holds one until the restore runs.
+    struct Fd2Restorer {
+        int saved;
+        ~Fd2Restorer() {
+            dup2(saved, 2);
+            close(saved);
+        }
+    };
+
+    std::string sid;
+    {
+        Fd2Restorer restorer{saved_fd2};
+        PrincipalProbeServer s;
+        // Initialize without the notifications/initialized follow-up: the
+        // session stays uninitialized, which is what the two sites need.
+        json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                     {"params", {{"protocolVersion", MCP_VERSION},
+                                 {"clientInfo", {{"name", "LogProbe"},
+                                                 {"version", "0"}}},
+                                 {"capabilities", json::object()}}}};
+        const auto auth = bearer("tok-a");
+        auto res = mcp_post(*s.cli, "/mcp", init, "", auth);
+        sid = res.value("_session_id", "");
+        ASSERT_FALSE(sid.empty());
+        ASSERT_EQ(36u, sid.size());
+
+        // WARNING site: a request on an uninitialized session.
+        json tools = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}};
+        mcp_post(*s.cli, "/mcp", tools, sid, auth);
+
+        // INFO site: logging/setLevel is handled before the initialization
+        // check, so it fires on the same uninitialized session.
+        json level = {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "logging/setLevel"},
+                      {"params", {{"level", "warning"}}}};
+        mcp_post(*s.cli, "/mcp", level, sid, auth);
+    }  // server stopped and fd 2 restored, in that order
+
+    std::string captured;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0) {
+        captured.append(buf, static_cast<size_t>(n));
+    }
+    close(pipe_fds[0]);
+
+    EXPECT_NE(captured.find(sid.substr(0, 8) + "..."), std::string::npos)
+        << "the truncated id should appear in the logs";
+    EXPECT_EQ(captured.find(sid), std::string::npos)
+        << "the full session id must never reach the logs";
+}
+#endif
 
 // start(false) must report the bind outcome, not just that a thread was
 // spawned. Before this, listen() ran bind and accept-loop together on the
