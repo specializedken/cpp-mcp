@@ -109,6 +109,13 @@ server.register_resource_template(
     });
 ```
 
+Captures are percent-decoded before the handler sees them (`items/a%2Fb`
+arrives as `a/b`). A URI does not match when a capture is a malformed escape
+(`%` without two hex digits) or decodes to control characters or `..` path
+segments, so captures never carry path traversal or unprintable bytes into a
+handler. Registration throws `std::invalid_argument` for templates with two
+variables in a row (`{a}{b}`), an unclosed `{`, or an empty name (`{}`).
+
 ## Server Setup
 
 ```cpp
