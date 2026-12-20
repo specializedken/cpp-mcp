@@ -1170,25 +1170,15 @@ void server::stop_impl() {
     // after this returns.
     if (stdio_active_.load()) {
         stdio_signal_stop();
-        // stdio_done_ is published just after admission. A stop that beats
-        // the publication waits a bounded moment for it to appear — the
-        // transport was admitted, so it will — then waits for the teardown
-        // to finish before anything else shuts down.
-        for (int attempt = 0;; ++attempt) {
-            std::shared_future<void> done;
-            {
-                std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
-                done = stdio_done_;
-            }
-            if (done.valid()) {
-                done.wait();
-                break;
-            }
-            if (!stdio_active_.load() || attempt >= 200) {
-                break;  // already gone, or impossibly late: do not hang
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Admission published the future in the same critical section that
+        // made the transport observable as active, so the copy is always
+        // valid: one wait covers the whole teardown, however it ends.
+        std::shared_future<void> done;
+        {
+            std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+            done = stdio_done_;
         }
+        done.wait();
     }
     http_server_->stop();
     stop_maintenance_thread();
@@ -3462,17 +3452,37 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     // another thread must be seen by the reader (flag or self-pipe byte),
     // and nothing may clear the flag again.
     stdio_stop_requested_ = false;
-    if (stdio_active_.exchange(true)) {
-        LOG_WARNING("start_stdio refused: stdio transport already running");
-        return;
+    // Admit under the pipe mutex, publishing the done-future in the same
+    // critical section that flips stdio_active_: a stop() that observes the
+    // transport as active can then always copy a valid future afterwards,
+    // so its wait needs no retry loop. stdio_used_ moves here with it: the
+    // done-promise is single-use, so an admitted run must be the only one
+    // that ever retrieves a future from it, however the run exits.
+    {
+        std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+        if (stdio_active_.exchange(true)) {
+            LOG_WARNING("start_stdio refused: stdio transport already running");
+            return;
+        }
+        stdio_used_ = true;
+        stdio_done_ = stdio_done_promise_.get_future().share();
     }
+    // Every exit after admission marks the transport down and releases a
+    // waiting stop(); the guard makes that unconditional, the pipe failure
+    // below included.
+    struct completion_guard {
+        server& self;
+        ~completion_guard() {
+            self.stdio_done_promise_.set_value();
+            self.stdio_active_.store(false);
+        }
+    } completion{*this};
     // The self-pipe is how stop() wakes the reader out of its poll. The
     // mutex is the one stdio_signal_stop reads the fds under; creating the
     // pipe under it keeps that read race-free.
     {
         std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
         if (pipe(stdio_stop_pipe_) != 0) {
-            stdio_active_ = false;
             LOG_ERROR("start_stdio: stop pipe failed: ", std::strerror(errno));
             return;
         }
@@ -3486,7 +3496,6 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     try {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            stdio_used_ = true;
             auto dispatcher = std::make_shared<event_dispatcher>();
             dispatcher->update_activity();
             session_dispatchers_[stdio_session_id_] = dispatcher;
@@ -3496,12 +3505,6 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         }
         started_ = true;
         stdio_out_fd_ = out_fd;
-        {
-            // Publish the done-future under the same mutex stop() reads it
-            // with, so a concurrent stop never sees a half-published future.
-            std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
-            stdio_done_ = stdio_done_promise_.get_future().share();
-        }
         // The maintenance thread runs here too, so the stdio session's
         // exemption from expiry is exercised by the same loop that enforces
         // it for every other session.
@@ -3619,9 +3622,10 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         }
     }
     close_session(stdio_session_id_);
-    stdio_done_promise_.set_value();
-    stdio_active_ = false;
     LOG_INFO("stdio transport stopped");
+    // The completion guard above fires here: the done-promise is set and
+    // the transport marked down on every exit path, including the pipe
+    // failure and any exception on the way.
 }
 
 void server::stdio_signal_stop() {
