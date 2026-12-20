@@ -1143,6 +1143,72 @@ static bool match_uri_template(const std::string& tmpl,
     return ti == tmpl.size() && ui == uri.size();
 }
 
+// One copy of the built-in resources/read handler. Both register_resource
+// and register_resource_template install it lazily; keeping a single
+// factory here means the two install sites cannot drift apart again.
+method_handler server::make_resources_read_handler() {
+    return [this](const json& params, const std::string& session_id) -> json {
+        if (!params.contains("uri") || !params["uri"].is_string()) {
+            throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
+        }
+
+        std::string uri = params["uri"];
+
+        auto reg = snapshot();
+
+        // Try static resources first
+        auto it = reg->resources.find(uri);
+        if (it != reg->resources.end()) {
+            json contents = json::array();
+            contents.push_back(it->second->read());
+            return json{{"contents", contents}};
+        }
+
+        // Try resource templates
+        for (const auto& tmpl : reg->resource_templates) {
+            std::map<std::string, std::string> uri_params;
+            if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
+                json result = tmpl.handler(uri, uri_params, session_id);
+                json contents = json::array();
+                contents.push_back(result);
+                return json{{"contents", contents}};
+            }
+        }
+
+        throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
+    };
+}
+
+// One copy of the built-in resources/templates/list handler, installed
+// lazily by both register_resource and register_resource_template.
+method_handler server::make_resources_templates_list_handler() {
+    return [this](const json& params, const std::string& session_id) -> json {
+        size_t start = 0;
+        size_t page_size = 1000;
+        if (params.contains("cursor") && params["cursor"].is_string()) {
+            try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
+        }
+
+        auto reg = snapshot();
+        json templates_json = json::array();
+        for (size_t i = start; i < reg->resource_templates.size() && templates_json.size() < page_size; i++) {
+            const auto& tmpl = reg->resource_templates[i];
+            templates_json.push_back({
+                {"uriTemplate", tmpl.uri_template},
+                {"name", tmpl.name},
+                {"description", tmpl.description},
+                {"mimeType", tmpl.mime_type}
+            });
+        }
+
+        json result = {{"resourceTemplates", templates_json}};
+        if (start + page_size < reg->resource_templates.size()) {
+            result["nextCursor"] = std::to_string(start + page_size);
+        }
+        return result;
+    };
+}
+
 void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
@@ -1151,36 +1217,7 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
 
     // Register methods for resource access
     if (method_handlers_.find("resources/read") == method_handlers_.end()) {
-        method_handlers_["resources/read"] = [this](const json& params, const std::string& session_id) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
-
-            std::string uri = params["uri"];
-
-            auto reg = snapshot();
-
-            // Try static resources first
-            auto it = reg->resources.find(uri);
-            if (it != reg->resources.end()) {
-                json contents = json::array();
-                contents.push_back(it->second->read());
-                return json{{"contents", contents}};
-            }
-
-            // Try resource templates
-            for (const auto& tmpl : reg->resource_templates) {
-                std::map<std::string, std::string> uri_params;
-                if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
-                    json result = tmpl.handler(uri, uri_params, session_id);
-                    json contents = json::array();
-                    contents.push_back(result);
-                    return json{{"contents", contents}};
-                }
-            }
-
-            throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
-        };
+        method_handlers_["resources/read"] = make_resources_read_handler();
     }
     
     if (method_handlers_.find("resources/list") == method_handlers_.end()) {
@@ -1237,31 +1274,7 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
     }
 
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
-        method_handlers_["resources/templates/list"] = [this](const json& params, const std::string& session_id) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            auto reg = snapshot();
-            json templates_json = json::array();
-            for (size_t i = start; i < reg->resource_templates.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = reg->resource_templates[i];
-                templates_json.push_back({
-                    {"uriTemplate", tmpl.uri_template},
-                    {"name", tmpl.name},
-                    {"description", tmpl.description},
-                    {"mimeType", tmpl.mime_type}
-                });
-            }
-
-            json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < reg->resource_templates.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
+        method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
 }
 
@@ -1281,59 +1294,11 @@ void server::register_resource_template(
     // Ensure resource read/list/template handlers are registered
     // (they may already exist if register_resource was called first)
     if (method_handlers_.find("resources/read") == method_handlers_.end()) {
-        // Force registration by calling register_resource with a dummy,
-        // or just register the read handler directly.
-        method_handlers_["resources/read"] = [this](const json& params, const std::string& session_id) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
-            std::string uri = params["uri"];
-            auto reg = snapshot();
-            auto it = reg->resources.find(uri);
-            if (it != reg->resources.end()) {
-                json contents = json::array();
-                contents.push_back(it->second->read());
-                return json{{"contents", contents}};
-            }
-            for (const auto& tmpl : reg->resource_templates) {
-                std::map<std::string, std::string> uri_params;
-                if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
-                    json result = tmpl.handler(uri, uri_params, session_id);
-                    json contents = json::array();
-                    contents.push_back(result);
-                    return json{{"contents", contents}};
-                }
-            }
-            throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
-        };
+        method_handlers_["resources/read"] = make_resources_read_handler();
     }
 
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
-        method_handlers_["resources/templates/list"] = [this](const json& params, const std::string& /*session_id*/) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            auto reg = snapshot();
-            json templates_json = json::array();
-            for (size_t i = start; i < reg->resource_templates.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = reg->resource_templates[i];
-                templates_json.push_back({
-                    {"uriTemplate", tmpl.uri_template},
-                    {"name", tmpl.name},
-                    {"description", tmpl.description},
-                    {"mimeType", tmpl.mime_type}
-                });
-            }
-
-            json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < reg->resource_templates.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
+        method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
 }
 

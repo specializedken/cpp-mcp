@@ -827,6 +827,13 @@ private:
     // registry itself is immutable, so callers can work on it lock-free.
     std::shared_ptr<const registry> snapshot() const;
 
+    // The built-in resources/read and resources/templates/list handlers are
+    // installed lazily by both register_resource and
+    // register_resource_template. The factories keep the two install sites
+    // on a single copy of each handler body.
+    method_handler make_resources_read_handler();
+    method_handler make_resources_templates_list_handler();
+
     // Authentication handler
     auth_handler auth_handler_;
     detailed_auth_handler detailed_auth_handler_;
