@@ -440,12 +440,30 @@ public:
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
 
         /**
-         * If non-empty, requests with an Origin header NOT in this set are
-         * rejected with HTTP 403 (DNS-rebinding protection per spec
-         * 2025-11-25). Empty means no Origin check, suitable for loopback or
-         * embedded deployments. Add e.g. "http://localhost:3000".
+         * Origin allowlist (DNS-rebinding protection per spec 2025-11-25).
+         * A request whose Origin header is not allowed is rejected with
+         * HTTP 403 by the pre-routing gate. Requests without an Origin
+         * (non-browser clients) are always allowed; "*" allows any Origin;
+         * a non-empty list is otherwise matched exactly. An empty list (the
+         * default) allows an Origin only when the server is bound to a
+         * loopback address and the Origin itself is a loopback one
+         * ("localhost", "127.0.0.1", "[::1]", any port, http or https);
+         * bound elsewhere, every Origin is refused. Add e.g.
+         * "http://localhost:3000" for a development page.
          */
         std::vector<std::string> allowed_origins;
+
+        /**
+         * Host allowlist (DNS-rebinding protection). A request whose Host
+         * header does not match an entry is rejected with HTTP 403. An
+         * entry without a port matches that host on any port; matching is
+         * case-insensitive. "*" disables the check. An empty list (the
+         * default) allows "localhost", "127.0.0.1" and "[::1]" with any
+         * port when bound to a loopback address, and checks nothing when
+         * bound elsewhere, because the server cannot know its public names
+         * -- set this list in that case.
+         */
+        std::vector<std::string> allowed_hosts;
 
         /** Enable the deprecated 2024-11-05 HTTP+SSE transport endpoints */
         bool enable_legacy_sse_transport{ true };
@@ -825,8 +843,11 @@ private:
     // each request. Erased with the rest of the session state on cleanup.
     std::map<std::string, session_info> session_clients_;
 
-    // Origin allowlist (empty = no Origin check)
+    // Origin allowlist (empty = loopback-only Origins on a loopback bind)
     std::vector<std::string> allowed_origins_;
+
+    // Host allowlist (empty = loopback defaults, or no check off loopback)
+    std::vector<std::string> allowed_hosts_;
 
     // Enable deprecated legacy HTTP+SSE endpoints
     bool enable_legacy_sse_transport_ = true;
@@ -865,12 +886,27 @@ private:
     validate_protocol_version_header(const httplib::Request& req,
                                      const std::string& session_id) const;
 
-    // Returns true if the request's Origin header is allowed (or no allowlist
-    // is configured, or the header is absent — which non-browser clients
-    // typically omit).
+    // Pre-routing gate for every request (including OPTIONS and the static
+    // files of set_mount_point): refuses a bad Host or Origin with 403 and a
+    // JSON-RPC error body before any route runs. Returns Handled once a
+    // refusal was written, Unhandled otherwise.
+    httplib::Server::HandlerResponse guard_request(const httplib::Request& req,
+                                                   httplib::Response& res) const;
+
+    // Returns true if the request's Host header is allowed under
+    // configuration::allowed_hosts (see that field for the rules).
+    bool host_is_allowed(const httplib::Request& req) const;
+
+    // Returns true if the request's Origin header is allowed: absent for
+    // non-browser clients, any Origin under "*", an exact match against a
+    // non-empty allowlist, or -- with an empty allowlist -- a loopback
+    // Origin on a loopback bind.
     bool origin_is_allowed(const httplib::Request& req) const;
 
-    // Set CORS response headers for an already-accepted request.
+    // Sets CORS response headers, but only for a request whose Origin the
+    // rules allow: "*" when the allowlist contains "*", otherwise the
+    // request's Origin with "Vary: Origin". A request without an Origin
+    // gets no CORS headers.
     void set_cors_headers(const httplib::Request& req,
                           httplib::Response& res,
                           const std::string& methods) const;

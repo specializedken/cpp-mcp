@@ -65,6 +65,101 @@ void set_jsonrpc_error(httplib::Response& res,
                     "application/json");
 }
 
+bool iequals(const std::string& a, const std::string& b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) ==
+                      std::tolower(static_cast<unsigned char>(y));
+           });
+}
+
+// True for the loopback addresses and names the gate accepts: "localhost",
+// "127.0.0.1", and the IPv6 loopback in bracketed ("[::1]") or bare ("::1")
+// form, in any case. Used for the server's bind host and for Origin/Host
+// values alike.
+bool is_loopback_address(const std::string& value) {
+    if (value.size() >= 2 && value.front() == '[' && value.back() == ']') {
+        return iequals(value.substr(1, value.size() - 2), "::1");
+    }
+    return iequals(value, "localhost") || iequals(value, "127.0.0.1") ||
+           iequals(value, "::1");
+}
+
+// Splits "host", "host:port", "[ipv6]" or "[ipv6]:port" into its parts. A
+// port, when present, must be all digits; the brackets stay in the host so
+// "[::1]" remains comparable with is_loopback_address().
+bool split_host_port(const std::string& value, std::string& host, std::string& port) {
+    const auto all_digits = [](const std::string& s) {
+        return !s.empty() &&
+               std::all_of(s.begin(), s.end(), [](char c) {
+                   return std::isdigit(static_cast<unsigned char>(c)) != 0;
+               });
+    };
+    if (!value.empty() && value.front() == '[') {
+        const auto close = value.find(']');
+        if (close == std::string::npos) {
+            return false;
+        }
+        host = value.substr(0, close + 1);
+        const std::string tail = value.substr(close + 1);
+        if (tail.empty()) {
+            return true;
+        }
+        if (tail.front() != ':' || !all_digits(tail.substr(1))) {
+            return false;
+        }
+        port = tail.substr(1);
+        return true;
+    }
+    const auto colon = value.rfind(':');
+    if (colon == std::string::npos) {
+        host = value;
+        return true;
+    }
+    host = value.substr(0, colon);
+    port = value.substr(colon + 1);
+    if (host.empty() || !all_digits(port)) {
+        return false;
+    }
+    return true;
+}
+
+// Parses an Origin strictly as "scheme://host[:port]" with nothing after
+// it. Anything else -- including the literal "null" Origin sent by
+// sandboxed pages and file:// documents -- fails, so callers refuse what
+// they cannot verify. The scheme is lowercased; the host keeps its form.
+bool parse_origin(const std::string& origin, std::string& scheme,
+                  std::string& host, std::string& port) {
+    const auto sep = origin.find("://");
+    if (sep == std::string::npos || sep == 0) {
+        return false;
+    }
+    scheme = origin.substr(0, sep);
+    for (char& c : scheme) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const std::string rest = origin.substr(sep + 3);
+    if (rest.empty()) {
+        return false;
+    }
+    return split_host_port(rest, host, port);
+}
+
+// True when a Host header matches a configuration entry: the host parts
+// match case-insensitively (bracketed IPv6 included), and an entry with a
+// port must match the port exactly -- an entry without one accepts any.
+bool host_matches_entry(const std::string& host_header, const std::string& entry) {
+    std::string header_host, header_port, entry_host, entry_port;
+    if (!split_host_port(host_header, header_host, header_port) ||
+        !split_host_port(entry, entry_host, entry_port)) {
+        return false;
+    }
+    if (!iequals(header_host, entry_host)) {
+        return false;
+    }
+    return entry_port.empty() || header_port == entry_port;
+}
+
 std::string quoted_auth_parameter(const std::string& value) {
     std::string escaped;
     escaped.reserve(value.size() + 2);
@@ -525,6 +620,7 @@ server::server(const server::configuration& conf)
     , max_sessions_(conf.max_sessions)
     , session_timeout_(conf.session_timeout)
     , allowed_origins_(conf.allowed_origins)
+    , allowed_hosts_(conf.allowed_hosts)
     , enable_legacy_sse_transport_(conf.enable_legacy_sse_transport)
     , expose_error_details_(conf.expose_error_details)
     , auth_resource_metadata_url_(conf.auth_resource_metadata_url)
@@ -583,9 +679,9 @@ server::server(const server::configuration& conf)
             LOG_ERROR("Unhandled unknown HTTP handler exception");
         }
 
-        if (origin_is_allowed(req)) {
-            set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
-        }
+        // set_cors_headers only emits headers for an allowed Origin, so
+        // this is safe (and useful) for any request that got this far.
+        set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
         set_jsonrpc_error(res, 500, nullptr, error_code::internal_error, "Internal error");
     });
 }
@@ -610,14 +706,19 @@ bool server::start(bool blocking) {
     }
     
     LOG_INFO("Starting MCP server on ", host_, ":", port_);
-    
+
+    // Origin/Host gate: runs for every request -- including OPTIONS and the
+    // static files of set_mount_point -- before any route, so no handler can
+    // be reached through a rebinding Host or a cross-site Origin. httplib
+    // replaces a previously installed handler, so restarting does not stack
+    // gates.
+    http_server_->set_pre_routing_handler(
+        [this](const httplib::Request& req, httplib::Response& res) {
+            return guard_request(req, res);
+        });
+
     // Setup CORS handling
     http_server_->Options(".*", [this](const httplib::Request& req, httplib::Response& res) {
-        if (!origin_is_allowed(req)) {
-            res.status = 403;
-            res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-            return;
-        }
         set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
         res.status = 204; // No Content
     });
@@ -1342,11 +1443,6 @@ void server::set_detailed_auth_handler(detailed_auth_handler handler) {
 }
 
 void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
-    if (!origin_is_allowed(req)) {
-        res.status = 403;
-        res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-        return;
-    }
     set_cors_headers(req, res, "GET, OPTIONS");
 
     const auto authorization = authorize_request(req, "");
@@ -1477,11 +1573,6 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
 }
 
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
-    if (!origin_is_allowed(req)) {
-        res.status = 403;
-        res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-        return;
-    }
     auto sid_it = req.params.find("session_id");
     std::string session_id = sid_it != req.params.end() ? sid_it->second : "";
     touch_session(session_id, req.remote_addr);
@@ -1644,29 +1735,106 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
 // Streamable HTTP transport (2025-03-26 spec)
 // ---------------------------------------------------------------------------
 
+httplib::Server::HandlerResponse server::guard_request(const httplib::Request& req,
+                                                       httplib::Response& res) const {
+    // Host first: a rebinding Host makes any Origin verdict meaningless,
+    // and the refusal should say so.
+    const char* refusal = nullptr;
+    if (!host_is_allowed(req)) {
+        refusal = "Forbidden host";
+    } else if (!origin_is_allowed(req)) {
+        refusal = "Forbidden origin";
+    }
+    if (refusal == nullptr) {
+        return httplib::Server::HandlerResponse::Unhandled;
+    }
+
+    set_jsonrpc_error(res, 403, nullptr, error_code::invalid_request, refusal);
+    // httplib does not drain an unread request body, so this connection
+    // must not be reused: without the close, the client's (or a proxy's)
+    // next request would be parsed out of the leftover body bytes.
+    res.set_header("Connection", "close");
+    return httplib::Server::HandlerResponse::Handled;
+}
+
+bool server::host_is_allowed(const httplib::Request& req) const {
+    if (std::find(allowed_hosts_.begin(), allowed_hosts_.end(), "*") !=
+        allowed_hosts_.end()) {
+        return true;  // explicit opt-out of the Host check
+    }
+
+    const std::string host_header = req.get_header_value("Host");
+    if (!allowed_hosts_.empty()) {
+        if (host_header.empty()) {
+            return false;  // HTTP/1.1 requires Host; refuse while checking
+        }
+        for (const std::string& entry : allowed_hosts_) {
+            if (host_matches_entry(host_header, entry)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Empty allowlist: a loopback bind only answers its own loopback names;
+    // bound elsewhere the server cannot know its public names, so there is
+    // nothing to check against (the README says to set allowed_hosts then).
+    if (!is_loopback_address(host_)) {
+        return true;
+    }
+    if (host_header.empty()) {
+        return false;
+    }
+    std::string host, port;
+    if (!split_host_port(host_header, host, port)) {
+        return false;
+    }
+    return is_loopback_address(host);
+}
+
 bool server::origin_is_allowed(const httplib::Request& req) const {
-    if (allowed_origins_.empty()) {
-        return true;  // unset = no check
-    }
-    std::string origin = req.get_header_value("Origin");
+    const std::string origin = req.get_header_value("Origin");
     if (origin.empty()) {
-        return true;  // browsers omit for same-origin / non-browser clients
+        return true;  // non-browser clients omit Origin; nothing to check
     }
-    return std::find(allowed_origins_.begin(), allowed_origins_.end(), origin)
-           != allowed_origins_.end();
+    if (std::find(allowed_origins_.begin(), allowed_origins_.end(), "*") !=
+        allowed_origins_.end()) {
+        return true;  // explicit opt-in to allowing any Origin
+    }
+    if (!allowed_origins_.empty()) {
+        return std::find(allowed_origins_.begin(), allowed_origins_.end(), origin)
+               != allowed_origins_.end();
+    }
+    // Empty allowlist (the default): only a loopback page may talk to a
+    // loopback-bound server. This keeps a drive-by POST from a web page --
+    // the DNS-rebinding case -- out while local development keeps working.
+    // The literal "null" Origin (sandboxed frames, file:// documents) fails
+    // to parse and is refused unless listed above.
+    if (!is_loopback_address(host_)) {
+        return false;
+    }
+    std::string scheme, origin_host, port;
+    if (!parse_origin(origin, scheme, origin_host, port)) {
+        return false;
+    }
+    return (scheme == "http" || scheme == "https") && is_loopback_address(origin_host);
 }
 
 void server::set_cors_headers(const httplib::Request& req,
                               httplib::Response& res,
                               const std::string& methods) const {
     const std::string origin = req.get_header_value("Origin");
-    if (allowed_origins_.empty()) {
+    if (origin.empty() || !origin_is_allowed(req)) {
+        return;  // no browser (or a refused one): no CORS headers
+    }
+
+    if (std::find(allowed_origins_.begin(), allowed_origins_.end(), "*") !=
+        allowed_origins_.end()) {
         res.set_header("Access-Control-Allow-Origin", "*");
-    } else if (!origin.empty() && origin_is_allowed(req)) {
+    } else {
         res.set_header("Access-Control-Allow-Origin", origin);
         res.set_header("Vary", "Origin");
     }
-
     res.set_header("Access-Control-Allow-Methods", methods);
     res.set_header("Access-Control-Allow-Headers",
                    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
@@ -1798,12 +1966,6 @@ request server::parse_jsonrpc_message(const json& j) const {
 }
 
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
-    if (!origin_is_allowed(req)) {
-        res.status = 403;
-        res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-        return;
-    }
-
     set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
 
     // Get or create session
@@ -1986,11 +2148,6 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
-    if (!origin_is_allowed(req)) {
-        res.status = 403;
-        res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-        return;
-    }
     set_cors_headers(req, res, "GET, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
@@ -2082,11 +2239,6 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
 }
 
 void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& res) {
-    if (!origin_is_allowed(req)) {
-        res.status = 403;
-        res.set_content("{\"error\":\"Forbidden origin\"}", "application/json");
-        return;
-    }
     set_cors_headers(req, res, "DELETE, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");

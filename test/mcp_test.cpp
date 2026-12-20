@@ -8,7 +8,16 @@
  */
 
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <future>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include "mcp_message.h"
 #include "mcp_server.h"
 #include "mcp_tool.h"
@@ -708,14 +717,6 @@ TEST(OriginAllowlist, AllowsListedOrigin) {
     EXPECT_EQ(resp->get_header_value("Vary"), "Origin");
 }
 
-TEST(OriginAllowlist, EmptyAllowlistAllowsAllOrigins) {
-    OriginServer s({});
-    auto resp = post_init_with_origin(*s.cli, "http://anywhere.example.com");
-    ASSERT_TRUE(resp);
-    EXPECT_EQ(resp->status, 200);
-    EXPECT_EQ(resp->get_header_value("Access-Control-Allow-Origin"), "*");
-}
-
 TEST(OriginAllowlist, MissingOriginIsAllowed) {
     OriginServer s({"http://localhost:3000"});
     json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
@@ -758,6 +759,323 @@ TEST(OriginAllowlist, AllowsListedPreflightOrigin) {
               "http://localhost:3000");
     EXPECT_NE(resp->get_header_value("Access-Control-Allow-Headers").find("Authorization"),
               std::string::npos);
+}
+
+// ===========================================================================
+// Secure HTTP Defaults (Origin/Host gate)
+// ===========================================================================
+
+namespace {
+
+// A server for the gate tests on a fresh loopback port. `tweak` adjusts the
+// default configuration (host "127.0.0.1") before the server starts; tests
+// that need different settings change the fields they care about.
+struct GateServer {
+    std::unique_ptr<server> srv;
+    std::unique_ptr<httplib::Client> cli;
+    int port;
+
+    explicit GateServer(const std::function<void(server::configuration&)>& tweak = {}) {
+        port = next_port();
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port;
+        if (tweak) {
+            tweak(conf);
+        }
+        srv = std::make_unique<server>(conf);
+        srv->start(false);
+        // Give the server a moment to bind
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        cli = std::make_unique<httplib::Client>("127.0.0.1", port);
+        cli->set_connection_timeout(2);
+        cli->set_read_timeout(5);
+    }
+    ~GateServer() {
+        cli.reset();
+        if (srv) srv->stop();
+    }
+};
+
+// An initialize request body for POST /mcp.
+std::string gate_init_body() {
+    json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                 {"params", {{"protocolVersion", LATEST_MCP_VERSION},
+                             {"clientInfo", {{"name", "t"}, {"version", "0"}}},
+                             {"capabilities", json::object()}}}};
+    return init.dump();
+}
+
+// POST an initialize request with the headers every well-behaved client
+// sends, plus `extra` (Origin, Host, ...).
+httplib::Result gate_post_init(httplib::Client& c, const httplib::Headers& extra = {}) {
+    httplib::Headers h = {
+        {"Content-Type", "application/json"},
+        {"Accept", "application/json, text/event-stream"}
+    };
+    for (const auto& header : extra) {
+        h.emplace(header.first, header.second);
+    }
+    return c.Post("/mcp", h, gate_init_body(), "application/json");
+}
+
+}  // namespace
+
+TEST(SecureDefaults, RejectsForeignOriginOnLoopbackByDefault) {
+    GateServer s;  // default configuration: empty allowlist, loopback bind
+
+    // A cross-site page must not be able to drive the server, even on
+    // loopback: this is the DNS-rebinding / drive-by POST case.
+    auto bad = gate_post_init(*s.cli, {{"Origin", "https://evil.example"}});
+    ASSERT_TRUE(bad);
+    EXPECT_EQ(bad->status, 403);
+    EXPECT_FALSE(bad->has_header("Access-Control-Allow-Origin"));
+    json body;
+    ASSERT_NO_THROW(body = json::parse(bad->body));
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_TRUE(body["id"].is_null());
+    EXPECT_EQ(body["error"]["code"], -32600);
+    EXPECT_EQ(body["error"]["message"], "Forbidden origin");
+
+    // A loopback Origin is a local development page, not an attacker.
+    auto good = gate_post_init(*s.cli, {{"Origin", "http://localhost:5173"}});
+    ASSERT_TRUE(good);
+    EXPECT_EQ(good->status, 200);
+    EXPECT_TRUE(good->has_header("Mcp-Session-Id"));
+}
+
+TEST(SecureDefaults, RejectsAllOriginsWhenNotBoundToLoopback) {
+    // Bound to 0.0.0.0 with an empty allowlist: the server cannot know its
+    // public names, so it refuses every Origin instead of guessing.
+    GateServer s([](server::configuration& conf) { conf.host = "0.0.0.0"; });
+    ASSERT_TRUE(s.srv->is_running()) << "0.0.0.0 bind failed in this environment";
+
+    auto foreign = gate_post_init(*s.cli, {{"Origin", "http://localhost:5173"}});
+    ASSERT_TRUE(foreign);
+    EXPECT_EQ(foreign->status, 403);
+
+    // Non-browser clients send no Origin and keep working.
+    auto no_origin = gate_post_init(*s.cli);
+    ASSERT_TRUE(no_origin);
+    EXPECT_EQ(no_origin->status, 200);
+}
+
+TEST(SecureDefaults, WildcardAllowsAnyOriginAndSendsStarCors) {
+    // "*" is the explicit opt-in to the old permissive behaviour.
+    GateServer s([](server::configuration& conf) { conf.allowed_origins = {"*"}; });
+
+    auto resp = gate_post_init(*s.cli, {{"Origin", "http://anywhere.example.com"}});
+    ASSERT_TRUE(resp);
+    EXPECT_EQ(resp->status, 200);
+    EXPECT_EQ(resp->get_header_value("Access-Control-Allow-Origin"), "*");
+}
+
+TEST(SecureDefaults, CorsHeadersOnlyWithAllowedOrigin) {
+    GateServer s;
+
+    // An allowed Origin is reflected, with Vary so caches keep them apart.
+    auto with_origin = gate_post_init(*s.cli, {{"Origin", "http://localhost:5173"}});
+    ASSERT_TRUE(with_origin);
+    EXPECT_EQ(with_origin->status, 200);
+    EXPECT_EQ(with_origin->get_header_value("Access-Control-Allow-Origin"),
+              "http://localhost:5173");
+    EXPECT_EQ(with_origin->get_header_value("Vary"), "Origin");
+    EXPECT_NE(with_origin->get_header_value("Access-Control-Allow-Methods").find("POST"),
+              std::string::npos);
+
+    // No Origin header means no browser involved: no CORS headers at all.
+    auto no_origin = gate_post_init(*s.cli);
+    ASSERT_TRUE(no_origin);
+    EXPECT_EQ(no_origin->status, 200);
+    EXPECT_FALSE(no_origin->has_header("Access-Control-Allow-Origin"));
+    EXPECT_FALSE(no_origin->has_header("Access-Control-Allow-Methods"));
+    EXPECT_FALSE(no_origin->has_header("Access-Control-Allow-Headers"));
+    EXPECT_FALSE(no_origin->has_header("Access-Control-Expose-Headers"));
+    EXPECT_FALSE(no_origin->has_header("Vary"));
+}
+
+TEST(SecureDefaults, RefusesNullOriginUnlessListed) {
+    // The literal "null" Origin (sandboxed pages, file:// documents) is not
+    // a loopback Origin and is refused by default.
+    GateServer s;
+    auto refused = gate_post_init(*s.cli, {{"Origin", "null"}});
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 403);
+
+    // Listing it explicitly allows it, like any other exact entry.
+    GateServer listed([](server::configuration& conf) { conf.allowed_origins = {"null"}; });
+    auto ok = gate_post_init(*listed.cli, {{"Origin", "null"}});
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(ok->status, 200);
+}
+
+TEST(SecureDefaults, RejectsBadHostOnEveryMethod) {
+    GateServer s;
+    const std::string bad_host = "evil.example:" + std::to_string(s.port);
+    httplib::Headers h = {
+        {"Host", bad_host},
+        {"Content-Type", "application/json"},
+        {"Accept", "application/json, text/event-stream"}
+    };
+
+    // httplib only adds a Host header when the request has none, so these
+    // requests really carry the evil Host.
+    auto post = s.cli->Post("/mcp", h, gate_init_body(), "application/json");
+    ASSERT_TRUE(post);
+    EXPECT_EQ(post->status, 403);
+    json body;
+    ASSERT_NO_THROW(body = json::parse(post->body));
+    EXPECT_EQ(body["error"]["message"], "Forbidden host");
+    EXPECT_TRUE(body["id"].is_null());
+
+    auto get = s.cli->Get("/mcp", h);
+    ASSERT_TRUE(get);
+    EXPECT_EQ(get->status, 403);
+
+    auto del = s.cli->Delete("/mcp", h);
+    ASSERT_TRUE(del);
+    EXPECT_EQ(del->status, 403);
+
+    auto options = s.cli->Options("/mcp", h);
+    ASSERT_TRUE(options);
+    EXPECT_EQ(options->status, 403);
+
+    // The Host is checked before the Origin: a request that fails both is
+    // refused as a bad Host.
+    httplib::Headers both = h;
+    both.emplace("Origin", "https://evil.example");
+    auto both_resp = s.cli->Post("/mcp", both, gate_init_body(), "application/json");
+    ASSERT_TRUE(both_resp);
+    EXPECT_EQ(both_resp->status, 403);
+    json both_body;
+    ASSERT_NO_THROW(both_body = json::parse(both_resp->body));
+    EXPECT_EQ(both_body["error"]["message"], "Forbidden host");
+}
+
+TEST(SecureDefaults, AllowedHostsEntries) {
+    // "*" turns the Host check off entirely.
+    GateServer star([](server::configuration& conf) { conf.allowed_hosts = {"*"}; });
+    auto star_resp = gate_post_init(*star.cli,
+                                    {{"Host", "evil.example:" + std::to_string(star.port)}});
+    ASSERT_TRUE(star_resp);
+    EXPECT_EQ(star_resp->status, 200);
+
+    // An entry without a port matches that host on any port, ignoring case.
+    GateServer loopback([](server::configuration& conf) { conf.allowed_hosts = {"localhost"}; });
+    auto any_port = gate_post_init(*loopback.cli, {{"Host", "localhost:12345"}});
+    ASSERT_TRUE(any_port);
+    EXPECT_EQ(any_port->status, 200);
+
+    auto upper_case = gate_post_init(*loopback.cli, {{"Host", "LOCALHOST:54321"}});
+    ASSERT_TRUE(upper_case);
+    EXPECT_EQ(upper_case->status, 200);
+
+    // A Host outside the list is refused.
+    auto outside = gate_post_init(*loopback.cli, {{"Host", "evil.example:12345"}});
+    ASSERT_TRUE(outside);
+    EXPECT_EQ(outside->status, 403);
+
+    // An entry with a port matches only that port.
+    GateServer exact([](server::configuration& conf) { conf.allowed_hosts = {"localhost:12345"}; });
+    auto right_port = gate_post_init(*exact.cli, {{"Host", "localhost:12345"}});
+    ASSERT_TRUE(right_port);
+    EXPECT_EQ(right_port->status, 200);
+
+    auto wrong_port = gate_post_init(*exact.cli, {{"Host", "localhost:54321"}});
+    ASSERT_TRUE(wrong_port);
+    EXPECT_EQ(wrong_port->status, 403);
+}
+
+#ifndef _WIN32
+TEST(SecureDefaults, MissingHostHeaderRefusedWhenCheckActive) {
+    GateServer s;
+
+    // HTTP/1.1 requires a Host header; while the check is active a request
+    // without one must not reach any handler. Sent over a raw socket because
+    // the httplib client always adds one.
+    int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(sock, 0) << "socket() failed";
+    // Closed on every exit path, including the ASSERTs above and below.
+    struct sock_guard {
+        int* fd;
+        ~sock_guard() {
+            if (*fd >= 0) ::close(*fd);
+        }
+    } guard{&sock};
+
+    // A receive timeout so a missing refusal fails the test instead of
+    // hanging it.
+    struct timeval tv {};
+    tv.tv_sec = 2;
+    ASSERT_EQ(::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), 0);
+
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(s.port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+
+    const std::string request =
+        "GET /mcp HTTP/1.1\r\n"
+        "Accept: application/json, text/event-stream\r\n"
+        "\r\n";
+    ASSERT_EQ(::send(sock, request.data(), request.size(), 0),
+              static_cast<ssize_t>(request.size()));
+
+    std::string response;
+    char buf[4096];
+    ssize_t n;
+    while ((n = ::recv(sock, buf, sizeof(buf), 0)) > 0) {
+        response.append(buf, static_cast<size_t>(n));
+    }
+    ASSERT_FALSE(response.empty()) << "no response (did recv time out?)";
+
+    EXPECT_NE(response.find(" 403 "), std::string::npos);
+    EXPECT_NE(response.find("Forbidden host"), std::string::npos);
+    // The refusal ends the connection: httplib does not drain unread bodies,
+    // so a keep-alive continuation could desynchronize the stream.
+    EXPECT_NE(response.find("Connection: close"), std::string::npos);
+}
+#endif
+
+TEST(SecureDefaults, StaticFilesGoThroughGate) {
+    // Files under set_mount_point are served by httplib's file handler,
+    // which runs after the pre-routing gate: a bad Origin or Host never
+    // reaches the disk.
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("mcp_gate_static_" + std::to_string(next_port()));
+    std::filesystem::create_directories(dir);
+    struct dir_guard {
+        std::filesystem::path path;
+        ~dir_guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } guard{dir};
+    {
+        std::ofstream file(dir / "hello.txt");
+        file << "static file content";
+    }
+
+    GateServer s;
+    ASSERT_TRUE(s.srv->set_mount_point("/static", dir.string()));
+
+    // A clean request is served.
+    auto ok = s.cli->Get("/static/hello.txt");
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(ok->status, 200);
+    EXPECT_EQ(ok->body, "static file content");
+
+    // A bad Origin is refused by the gate, not served.
+    auto bad_origin = s.cli->Get("/static/hello.txt", {{"Origin", "https://evil.example"}});
+    ASSERT_TRUE(bad_origin);
+    EXPECT_EQ(bad_origin->status, 403);
+
+    // So is a bad Host.
+    auto bad_host = s.cli->Get("/static/hello.txt",
+                               {{"Host", "evil.example:" + std::to_string(s.port)}});
+    ASSERT_TRUE(bad_host);
+    EXPECT_EQ(bad_host->status, 403);
 }
 
 namespace {
@@ -1567,16 +1885,29 @@ TEST_F(ServerTest, PromptsGetNotFound) {
 // ===========================================================================
 
 TEST_F(ServerTest, CorsPreflightHeaders) {
-    auto res = cli_->Options("/mcp");
+    // A preflight from an allowed loopback Origin gets the full CORS set,
+    // with the Origin reflected.
+    httplib::Headers h = {{"Origin", "http://localhost:5173"}};
+    auto res = cli_->Options("/mcp", h);
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 204);
-    EXPECT_TRUE(res->has_header("Access-Control-Allow-Origin"));
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Origin"), "http://localhost:5173");
+    EXPECT_EQ(res->get_header_value("Vary"), "Origin");
     EXPECT_TRUE(res->has_header("Access-Control-Allow-Methods"));
     EXPECT_TRUE(res->has_header("Access-Control-Allow-Headers"));
     EXPECT_TRUE(res->has_header("Access-Control-Expose-Headers"));
 
     std::string expose = res->get_header_value("Access-Control-Expose-Headers");
     EXPECT_NE(expose.find("Mcp-Session-Id"), std::string::npos);
+
+    // Without an Origin there is no browser to serve: no CORS headers.
+    auto plain = cli_->Options("/mcp");
+    ASSERT_TRUE(plain);
+    EXPECT_EQ(plain->status, 204);
+    EXPECT_FALSE(plain->has_header("Access-Control-Allow-Origin"));
+    EXPECT_FALSE(plain->has_header("Access-Control-Allow-Methods"));
+    EXPECT_FALSE(plain->has_header("Access-Control-Allow-Headers"));
+    EXPECT_FALSE(plain->has_header("Access-Control-Expose-Headers"));
 }
 
 TEST_F(ServerTest, StreamableHttpGetSendsInitialBytesImmediately) {
