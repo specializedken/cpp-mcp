@@ -1719,6 +1719,78 @@ TEST(SessionPrincipal, ForeignRequestDoesNotKeepSessionAlive) {
         << "the session survived a foreign request storm past the idle timeout";
 }
 
+// ===========================================================================
+// Session id logging
+// ===========================================================================
+#ifndef _WIN32
+TEST(SessionLogs, FullSessionIdNeverLogged) {
+    // Session ids reach the logs truncated to their first 8 characters, so
+    // a log reader cannot lift a usable id out of them. Capture the server's
+    // stderr through a pipe and exercise both an INFO and a WARNING site
+    // that print the id.
+    set_log_level(log_level::info);
+
+    int pipe_fds[2];
+    ASSERT_EQ(0, pipe(pipe_fds));
+    const int saved_fd2 = dup(2);
+    ASSERT_GE(saved_fd2, 0);
+    ASSERT_NE(-1, dup2(pipe_fds[1], 2));  // returns the new fd, not 0
+    close(pipe_fds[1]);  // fd 2 keeps the only remaining write reference
+
+    // Restores fd 2 even when a request below fails. Its scope must end
+    // before the drain: EOF on the pipe needs every write reference gone,
+    // and fd 2 holds one until the restore runs.
+    struct Fd2Restorer {
+        int saved;
+        ~Fd2Restorer() {
+            dup2(saved, 2);
+            close(saved);
+        }
+    };
+
+    std::string sid;
+    {
+        Fd2Restorer restorer{saved_fd2};
+        PrincipalProbeServer s;
+        // Initialize without the notifications/initialized follow-up: the
+        // session stays uninitialized, which is what the two sites need.
+        json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                     {"params", {{"protocolVersion", MCP_VERSION},
+                                 {"clientInfo", {{"name", "LogProbe"},
+                                                 {"version", "0"}}},
+                                 {"capabilities", json::object()}}}};
+        const auto auth = bearer("tok-a");
+        auto res = mcp_post(*s.cli, "/mcp", init, "", auth);
+        sid = res.value("_session_id", "");
+        ASSERT_FALSE(sid.empty());
+        ASSERT_EQ(36u, sid.size());
+
+        // WARNING site: a request on an uninitialized session.
+        json tools = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}};
+        mcp_post(*s.cli, "/mcp", tools, sid, auth);
+
+        // INFO site: logging/setLevel is handled before the initialization
+        // check, so it fires on the same uninitialized session.
+        json level = {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "logging/setLevel"},
+                      {"params", {{"level", "warning"}}}};
+        mcp_post(*s.cli, "/mcp", level, sid, auth);
+    }  // server stopped and fd 2 restored, in that order
+
+    std::string captured;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0) {
+        captured.append(buf, static_cast<size_t>(n));
+    }
+    close(pipe_fds[0]);
+
+    EXPECT_NE(captured.find(sid.substr(0, 8) + "..."), std::string::npos)
+        << "the truncated id should appear in the logs";
+    EXPECT_EQ(captured.find(sid), std::string::npos)
+        << "the full session id must never reach the logs";
+}
+#endif
+
 // start(false) must report the bind outcome, not just that a thread was
 // spawned. Before this, listen() ran bind and accept-loop together on the
 // worker, so start() returned true for a server that never bound and the host

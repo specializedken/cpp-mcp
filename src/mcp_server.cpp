@@ -89,6 +89,14 @@ bool constant_time_string_equals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+// Session ids are truncated for the logs: the first 8 characters plus an
+// ellipsis. A log reader must not be able to lift a usable session id out of
+// the logs; 8 hex characters are far short of a full UUID and still enough
+// to correlate lines that refer to the same session.
+std::string log_session(const std::string& session_id) {
+    return session_id.size() > 8 ? session_id.substr(0, 8) + "..." : session_id;
+}
+
 // True for the loopback addresses and names the gate accepts: "localhost",
 // "127.0.0.1", and the IPv6 loopback in bracketed ("[::1]") or bare ("::1")
 // form, in any case. Used for the server's bind host and for Origin/Host
@@ -1651,7 +1659,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
                     try {
                         bool sent = session_dispatcher->send_event(":\n\n");
                         if (!sent) {
-                            LOG_WARNING("Failed to send keepalive, client may have closed connection: ", session_id);
+                            LOG_WARNING("Failed to send keepalive, client may have closed connection: ", log_session(session_id));
                             break;
                         }
                         session_dispatcher->update_activity();
@@ -1661,7 +1669,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
                     }
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("SSE session thread exception: ", session_id, ", ", e.what());
+                LOG_ERROR("SSE session thread exception: ", log_session(session_id), ", ", e.what());
             }
         
             close_session(session_id);
@@ -1684,7 +1692,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
             // Wait for event
             bool result = session_dispatcher->wait_event(&sink);
             if (!result) {
-                LOG_WARNING("Failed to wait for event, closing connection: ", session_id);
+                LOG_WARNING("Failed to wait for event, closing connection: ", log_session(session_id));
                 
                 close_session(session_id);
                 
@@ -1783,7 +1791,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
                 res.set_content("Accepted", "text/plain");
                 return;
             }
-            LOG_ERROR("Session not found: ", session_id);
+            LOG_ERROR("Session not found: ", log_session(session_id));
             set_jsonrpc_error(res, 404, request_id_or_null(req_json),
                               error_code::invalid_request, "Session not found");
             return;
@@ -1864,7 +1872,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             bool result = dispatcher->send_event(ss.str());
 
             if (!result) {
-                LOG_ERROR("Failed to send response via SSE: session_id=", session_id);
+                LOG_ERROR("Failed to send response via SSE: session_id=", log_session(session_id));
             }
         });
     } catch (const std::exception& e) {
@@ -2569,12 +2577,12 @@ json server::process_request(const request& req,
                 }
                 session_log_levels_[session_id] = level;
             }
-            LOG_INFO("Session ", session_id, " set log level to: ", level);
+            LOG_INFO("Session ", log_session(session_id), " set log level to: ", level);
             return response::create_success(req.id, json::object()).to_json();
         }
 
         if (!is_session_initialized(session_id)) {
-            LOG_WARNING("Session not initialized: ", session_id);
+            LOG_WARNING("Session not initialized: ", log_session(session_id));
             return response::create_error(
                 req.id,
                 error_code::invalid_request,
@@ -2802,7 +2810,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = session_dispatchers_.find(session_id);
         if (it == session_dispatchers_.end()) {
-            LOG_ERROR("Session not found: ", session_id);
+            LOG_ERROR("Session not found: ", log_session(session_id));
             return;
         }
         dispatcher = it->second;
@@ -2810,7 +2818,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     
     // Confirm dispatcher is still valid
     if (!dispatcher || dispatcher->is_closed()) {
-        LOG_WARNING("Cannot send to closed session: ", session_id);
+        LOG_WARNING("Cannot send to closed session: ", log_session(session_id));
         return;
     }
     
@@ -2820,7 +2828,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     bool result = dispatcher->send_event(ss.str());
     
     if (!result) {
-        LOG_ERROR("Failed to send message to session: ", session_id);
+        LOG_ERROR("Failed to send message to session: ", log_session(session_id));
     }
 }
 
@@ -3090,7 +3098,7 @@ void server::check_inactive_sessions() {
     
     // Close inactive sessions
     for (const auto& session_id : sessions_to_close) {
-        LOG_INFO("Closing inactive session: ", session_id);
+        LOG_INFO("Closing inactive session: ", log_session(session_id));
         
         close_session(session_id);
     }
@@ -3144,9 +3152,9 @@ void server::close_session(const std::string& session_id) {
             try {
                 handler(session_id);
             } catch (const std::exception& e) {
-                LOG_WARNING("Session cleanup handler threw: ", session_id, ", ", e.what());
+                LOG_WARNING("Session cleanup handler threw: ", log_session(session_id), ", ", e.what());
             } catch (...) {
-                LOG_WARNING("Session cleanup handler threw unknown exception: ", session_id);
+                LOG_WARNING("Session cleanup handler threw unknown exception: ", log_session(session_id));
             }
         }
     } catch (...) {
