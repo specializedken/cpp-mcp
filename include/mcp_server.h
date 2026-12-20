@@ -468,6 +468,14 @@ public:
         /** Enable the deprecated 2024-11-05 HTTP+SSE transport endpoints */
         bool enable_legacy_sse_transport{ true };
 
+        /**
+         * When true (the default), POST /mcp must carry an Accept header
+         * offering both application/json and text/event-stream, as the
+         * Streamable HTTP spec requires. Set false for clients that omit
+         * Accept or offer only one of the two media types.
+         */
+        bool require_accept_header{ true };
+
         /** Include exception details in protocol errors. Keep false for untrusted clients. */
         bool expose_error_details{ false };
 
@@ -851,6 +859,9 @@ private:
 
     // Enable deprecated legacy HTTP+SSE endpoints
     bool enable_legacy_sse_transport_ = true;
+
+    // Whether POST /mcp must carry a spec-compliant Accept header
+    bool require_accept_header_ = true;
 
     // Whether to expose exception details to clients
     bool expose_error_details_ = false;

@@ -160,6 +160,111 @@ bool host_matches_entry(const std::string& host_header, const std::string& entry
     return entry_port.empty() || header_port == entry_port;
 }
 
+// True when a Content-Type header is exactly the application/json media
+// type: parameters such as charset are allowed, and the case does not
+// matter.
+bool content_type_is_json(const std::string& content_type) {
+    const auto semicolon = content_type.find(';');
+    std::string media = content_type.substr(0, semicolon);
+    const auto first = media.find_first_not_of(" \t");
+    const auto last = media.find_last_not_of(" \t");
+    if (first == std::string::npos) {
+        return false;
+    }
+    media = media.substr(first, last - first + 1);
+    for (char& c : media) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return media == "application/json";
+}
+
+// True when an Accept header offers the given (lowercase) media type. A
+// token matches exactly or through a wildcard (*/* accepts everything,
+// application/* any application type). A "q=0" parameter marks the token
+// as not accepted; other parameters and malformed q values are ignored,
+// so a sloppy client is not punished for a typo in a parameter it did not
+// mean to use.
+bool accept_header_offers(const std::string& accept, const std::string& media_type) {
+    size_t pos = 0;
+    while (pos < accept.size()) {
+        const auto comma = accept.find(',', pos);
+        std::string token = accept.substr(
+            pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = comma == std::string::npos ? accept.size() : comma + 1;
+
+        // Split the token into the media type and its parameters on ';'.
+        std::string type;
+        std::vector<std::string> params;
+        size_t part = 0;
+        bool first_part = true;
+        while (true) {
+            const auto semi = token.find(';', part);
+            std::string piece = token.substr(
+                part, semi == std::string::npos ? std::string::npos : semi - part);
+            if (first_part) {
+                type = piece;
+                first_part = false;
+            } else {
+                params.push_back(piece);
+            }
+            if (semi == std::string::npos) {
+                break;
+            }
+            part = semi + 1;
+        }
+
+        const auto first = type.find_first_not_of(" \t");
+        const auto last = type.find_last_not_of(" \t");
+        if (first == std::string::npos) {
+            continue;  // empty token
+        }
+        type = type.substr(first, last - first + 1);
+        for (char& c : type) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+
+        bool rejected = false;
+        for (const std::string& param : params) {
+            const auto eq = param.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+            std::string name = param.substr(0, eq);
+            std::string value = param.substr(eq + 1);
+            const auto nb = name.find_first_not_of(" \t");
+            const auto ne = name.find_last_not_of(" \t");
+            const auto vb = value.find_first_not_of(" \t");
+            const auto ve = value.find_last_not_of(" \t");
+            if (nb == std::string::npos || ne == std::string::npos ||
+                vb == std::string::npos || ve == std::string::npos) {
+                continue;
+            }
+            if (name.substr(nb, ne - nb + 1) != "q") {
+                continue;
+            }
+            try {
+                if (std::stod(value.substr(vb, ve - vb + 1)) == 0.0) {
+                    rejected = true;
+                }
+            } catch (const std::exception&) {
+                // Malformed q: ignore the parameter.
+            }
+        }
+        if (rejected) {
+            continue;
+        }
+
+        if (type == media_type || type == "*/*") {
+            return true;
+        }
+        const auto slash = media_type.find('/');
+        if (slash != std::string::npos && type == media_type.substr(0, slash) + "/*") {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string quoted_auth_parameter(const std::string& value) {
     std::string escaped;
     escaped.reserve(value.size() + 2);
@@ -622,6 +727,7 @@ server::server(const server::configuration& conf)
     , allowed_origins_(conf.allowed_origins)
     , allowed_hosts_(conf.allowed_hosts)
     , enable_legacy_sse_transport_(conf.enable_legacy_sse_transport)
+    , require_accept_header_(conf.require_accept_header)
     , expose_error_details_(conf.expose_error_details)
     , auth_resource_metadata_url_(conf.auth_resource_metadata_url)
     , max_request_body_size_(conf.max_request_body_size)
@@ -1587,6 +1693,15 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         return;
     }
 
+    // Same Content-Type gate as /mcp: a cross-site text/plain POST must
+    // not reach the JSON-RPC layer. Only POST is routed here, so no Accept
+    // check applies (legacy clients predate the streamable requirement).
+    if (!content_type_is_json(req.get_header_value("Content-Type"))) {
+        set_jsonrpc_error(res, 415, nullptr, error_code::invalid_request,
+                          "Content-Type must be application/json");
+        return;
+    }
+
     // Handle OPTIONS request (CORS pre-flight)
     if (req.method == "OPTIONS") {
         res.status = 204; // No Content
@@ -1976,6 +2091,25 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     if (authorization.status != auth_status::authorized) {
         reject_authorization(res, authorization);
         return;
+    }
+
+    // Content-Type and Accept gate the body. They run after auth, so an
+    // unauthenticated caller learns nothing from them, and before the body
+    // is parsed, so a "simple" cross-site POST (text/plain needs no
+    // preflight) never reaches the JSON-RPC layer.
+    if (!content_type_is_json(req.get_header_value("Content-Type"))) {
+        set_jsonrpc_error(res, 415, nullptr, error_code::invalid_request,
+                          "Content-Type must be application/json");
+        return;
+    }
+    if (require_accept_header_) {
+        const std::string accept = req.get_header_value("Accept");
+        if (!accept_header_offers(accept, "application/json") ||
+            !accept_header_offers(accept, "text/event-stream")) {
+            set_jsonrpc_error(res, 406, nullptr, error_code::invalid_request,
+                              "Accept must include application/json and text/event-stream");
+            return;
+        }
     }
 
     // Reflect the protocol version of this exchange on every response.

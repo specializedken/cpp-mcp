@@ -1078,6 +1078,101 @@ TEST(SecureDefaults, StaticFilesGoThroughGate) {
     EXPECT_EQ(bad_host->status, 403);
 }
 
+TEST(SecureDefaults, RejectsNonJsonContentType) {
+    GateServer s;
+
+    std::atomic<int> calls{0};
+    auto probe = tool_builder("probe")
+        .with_description("Probe")
+        .build();
+    s.srv->register_tool(probe, [&calls](const json&, const std::string&) -> json {
+        ++calls;
+        return json::array();
+    });
+
+    auto [sid, _] = mcp_initialize(*s.cli);
+    ASSERT_FALSE(sid.empty());
+
+    // A "simple" cross-site POST needs no preflight, so a text/plain body
+    // must not reach the JSON-RPC layer at all.
+    json call = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                 {"params", {{"name", "probe"}, {"arguments", json::object()}}}};
+    auto refused = s.cli->Post("/mcp",
+                               {{"Mcp-Session-Id", sid}, {"Content-Type", "text/plain"}},
+                               call.dump(), "text/plain");
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 415);
+    json body;
+    ASSERT_NO_THROW(body = json::parse(refused->body));
+    EXPECT_EQ(body["error"]["code"], -32600);
+    EXPECT_EQ(body["error"]["message"], "Content-Type must be application/json");
+    EXPECT_EQ(calls.load(), 0);
+
+    // Parameters on the media type are fine, and the case does not matter.
+    auto accepted = s.cli->Post("/mcp",
+                                {{"Mcp-Session-Id", sid},
+                                 {"Content-Type", "Application/JSON; charset=utf-8"}},
+                                call.dump(), "Application/JSON");
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->status, 200);
+    EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(SecureDefaults, LegacyMessageRejectsNonJsonContentType) {
+    // The legacy transport is opt-in now; enable it explicitly so this test
+    // does not depend on the default.
+    GateServer s([](server::configuration& conf) { conf.enable_legacy_sse_transport = true; });
+
+    auto refused = s.cli->Post("/message?session_id=missing",
+                               {{"Content-Type", "text/plain"}}, "{}", "text/plain");
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 415);
+    json body;
+    ASSERT_NO_THROW(body = json::parse(refused->body));
+    EXPECT_EQ(body["error"]["code"], -32600);
+    EXPECT_EQ(body["error"]["message"], "Content-Type must be application/json");
+}
+
+TEST(SecureDefaults, RejectsBadAccept) {
+    GateServer s;
+
+    // The Streamable HTTP spec requires clients to accept both response
+    // media types. httplib clients default to Accept: */*, which counts;
+    // an empty value goes through the same server-side path as a missing
+    // header (get_header_value returns "" for both).
+    const struct {
+        const char* name;
+        const char* accept;
+        int expected;
+    } cases[] = {
+        {"missing", "", 406},
+        {"json only", "application/json", 406},
+        {"sse only", "text/event-stream", 406},
+        {"sse explicitly refused", "application/json, text/event-stream;q=0", 406},
+        {"wildcard", "*/*", 200},
+        {"type wildcards", "application/*, text/*", 200},
+        {"both types", "application/json, text/event-stream", 200},
+    };
+    for (const auto& c : cases) {
+        auto res = s.cli->Post("/mcp",
+                               {{"Content-Type", "application/json"}, {"Accept", c.accept}},
+                               gate_init_body(), "application/json");
+        ASSERT_TRUE(res) << c.name;
+        EXPECT_EQ(res->status, c.expected) << c.name;
+    }
+}
+
+TEST(SecureDefaults, RequireAcceptHeaderFalseSkipsCheck) {
+    // Old clients that omit Accept (or offer only one media type) can be
+    // served by turning the check off.
+    GateServer s([](server::configuration& conf) { conf.require_accept_header = false; });
+
+    auto res = s.cli->Post("/mcp", {{"Content-Type", "application/json"}},
+                           gate_init_body(), "application/json");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+}
+
 namespace {
 struct AuthServer {
     std::unique_ptr<server> srv;
