@@ -3086,7 +3086,15 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
         LOG_WARNING("Cannot send to closed session: ", log_session(session_id));
         return;
     }
-    
+
+    // Stdio sink: the pseudo-session has no SSE stream; its replies and
+    // notifications go to the output fd as plain JSON lines, serialized as
+    // whole lines so concurrent producers cannot interleave partial frames.
+    if (session_id == stdio_session_id_) {
+        stdio_write_line(wire(message));
+        return;
+    }
+
     // Send message
     std::stringstream ss;
     ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
@@ -3576,8 +3584,25 @@ void server::stdio_handle_frame(const std::string& line) {
         return;
     }
 
-    json result = process_request(req, stdio_session_id_, stdio_session_id_);
-    stdio_write_line(wire(result));
+    // Requests are dispatched to the thread pool: replies go out as they
+    // become ready, not in request order, like the HTTP transport.
+    try {
+        thread_pool_.enqueue([this, req]() {
+            // Drop work that never started, like the legacy transport does.
+            if (!running_) {
+                return;
+            }
+            const json result =
+                process_request(req, stdio_session_id_, stdio_session_id_);
+            stdio_write_line(wire(result));
+        });
+    } catch (const std::exception&) {
+        // Queue full or pool stopped. HTTP answers 503 {"error":"Server
+        // busy"} — a status stdio cannot express — so the same condition
+        // becomes a JSON-RPC internal error here, keeping the id so the
+        // client can correlate it.
+        stdio_write_error(req.id, error_code::internal_error, "Server busy");
+    }
 }
 
 void server::stdio_write_line(const std::string& payload) {

@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <poll.h>
@@ -431,10 +433,19 @@ TEST_F(StdioTest, ValidIdentifiedPingsAcceptOptionalObjectParams) {
     write_frame(rpc_frame(2, "ping", json::object()));
     write_frame(rpc_frame("ping-id", "ping", json::object()));
 
-    for (const json& expected_id : {json(-7), json(2), json("ping-id")}) {
+    // Requests are dispatched to the thread pool, so the replies may come
+    // back in any order; every id must still get exactly one result reply.
+    std::vector<json> got;
+    for (int i = 0; i < 3; ++i) {
         const json res = read_frame();
-        EXPECT_EQ(expected_id, res.value("id", json()));
-        EXPECT_TRUE(res.contains("result"));
+        ASSERT_TRUE(res.is_object()) << "expected a JSON object on stdout";
+        EXPECT_TRUE(res.contains("result")) << res.dump();
+        got.push_back(res.value("id", json()));
+    }
+    EXPECT_EQ(3u, got.size());
+    for (const json& expected : {json(-7), json(2), json("ping-id")}) {
+        EXPECT_NE(got.end(), std::find(got.begin(), got.end(), expected))
+            << "missing reply for id " << expected.dump();
     }
 }
 
@@ -632,6 +643,312 @@ TEST_F(StdioTest, SessionNotCountedAgainstMaxSessions) {
     server_test_access::insert_test_dispatcher(*srv_, "http-fake");
     EXPECT_EQ(2u, server_test_access::dispatcher_count(*srv_));
     EXPECT_FALSE(server_test_access::capacity_available(*srv_));
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency and server-to-client messages
+// ---------------------------------------------------------------------------
+
+TEST_F(StdioTest, ConcurrentRequestsReplyAsTheyFinish) {
+    server::configuration conf;
+    conf.name = "StdioTestServer";
+    conf.version = "1.0.0";
+    conf.threadpool_size = 2;  // a parked call must not block the other worker
+    srv_ = std::make_unique<server>(conf);
+    auto echo = tool_builder("echo")
+        .with_description("Echo")
+        .with_string_param("text", "text")
+        .build();
+    srv_->register_tool(echo, [](const json& args, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", args.value("text", "")}}});
+    });
+
+    // The slow tool signals it started, then waits for the release with a
+    // bound, so a failing test cannot hang the suite.
+    auto started = std::make_shared<std::promise<void>>();
+    auto started_seen = started->get_future().share();
+    auto release = std::make_shared<std::promise<void>>();
+    auto released = release->get_future().share();
+    auto slow = tool_builder("slow").with_description("Slow").build();
+    srv_->register_tool(slow,
+                        [started, started_seen, released](const json&,
+                                                           const std::string&) -> json {
+                            started->set_value();
+                            released.wait_for(std::chrono::seconds(5));
+                            return json::array(
+                                {{{"type", "text"}, {"text", "slow-done"}}});
+                        });
+
+    run_stdio();
+    handshake();
+
+    // Release whatever the handler waits for when the test ends, before
+    // TearDown stops the server.
+    struct Releaser {
+        std::shared_ptr<std::promise<void>> p;
+        ~Releaser() {
+            try {
+                p->set_value();
+            } catch (...) {
+            }
+        }
+    } releaser{release};
+
+    write_frame(rpc_frame(1, "tools/call", {{"name", "slow"}}));
+    ASSERT_EQ(std::future_status::ready, started_seen.wait_for(std::chrono::seconds(2)))
+        << "the slow tool never started";
+
+    // The slow call is parked on a pool thread; a fast call must overtake
+    // it and its reply must arrive first.
+    write_frame(rpc_frame(2, "tools/call",
+                          {{"name", "echo"}, {"arguments", {{"text", "fast"}}}}));
+    const json fast = read_frame();
+    EXPECT_EQ(2, fast.value("id", 0));
+    ASSERT_TRUE(fast.contains("result")) << fast.dump();
+    EXPECT_EQ("fast", fast["result"]["content"][0].value("text", ""));
+
+    release->set_value();
+    const json slow_res = read_frame();
+    EXPECT_EQ(1, slow_res.value("id", 0));
+    ASSERT_TRUE(slow_res.contains("result")) << slow_res.dump();
+    EXPECT_EQ("slow-done", slow_res["result"]["content"][0].value("text", ""));
+}
+
+TEST_F(StdioTest, CancellationReachesTheHandler) {
+    server::configuration conf;
+    conf.name = "StdioTestServer";
+    conf.version = "1.0.0";
+    conf.threadpool_size = 2;  // the cancelled call and the notification must overlap
+    srv_ = std::make_unique<server>(conf);
+
+    auto started = std::make_shared<std::promise<void>>();
+    auto started_seen = started->get_future().share();
+    auto slow = tool_builder("slow").with_description("Slow").build();
+    srv_->register_tool(slow,
+                        [srv = srv_.get(), started, started_seen](
+                            const json&, const std::string& sid) -> json {
+                            // in_flight is registered before the handler
+                            // runs, so once started is set the cancel can
+                            // land. Poll with a bound.
+                            started->set_value();
+                            const auto deadline = std::chrono::steady_clock::now() +
+                                                  std::chrono::seconds(4);
+                            while (!srv->is_cancelled(json(42), sid) &&
+                                   std::chrono::steady_clock::now() < deadline) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            }
+                            const bool cancelled = srv->is_cancelled(json(42), sid);
+                            return json::array(
+                                {{{"type", "text"},
+                                  {"text", cancelled ? "cancelled" : "not-cancelled"}}});
+                        });
+
+    run_stdio();
+    handshake();
+
+    write_frame(rpc_frame(42, "tools/call", {{"name", "slow"}}));
+    ASSERT_EQ(std::future_status::ready, started_seen.wait_for(std::chrono::seconds(2)))
+        << "the slow tool never started";
+
+    // The notification is answered by nothing; the handler must observe it.
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 42}}));
+    const json res = read_frame();
+    EXPECT_EQ(42, res.value("id", 0));
+    ASSERT_TRUE(res.contains("result")) << res.dump();
+    EXPECT_EQ("cancelled", res["result"]["content"][0].value("text", ""));
+}
+
+TEST_F(StdioTest, QueueFullAnswersBusy) {
+    server::configuration conf;
+    conf.name = "StdioTestServer";
+    conf.version = "1.0.0";
+    conf.threadpool_size = 1;   // a single worker
+    conf.max_queued_tasks = 1;  // a single queued slot
+    srv_ = std::make_unique<server>(conf);
+    auto echo = tool_builder("echo")
+        .with_description("Echo")
+        .with_string_param("text", "text")
+        .build();
+    srv_->register_tool(echo, [](const json& args, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", args.value("text", "")}}});
+    });
+
+    auto started = std::make_shared<std::promise<void>>();
+    auto started_seen = started->get_future().share();
+    auto release = std::make_shared<std::promise<void>>();
+    auto released = release->get_future().share();
+    auto blocker = tool_builder("block").with_description("Block").build();
+    srv_->register_tool(blocker,
+                        [started, started_seen, released](const json&,
+                                                           const std::string&) -> json {
+                            started->set_value();
+                            released.wait_for(std::chrono::seconds(5));
+                            return json::array(
+                                {{{"type", "text"}, {"text", "block-done"}}});
+                        });
+
+    run_stdio();
+    handshake();
+
+    struct Releaser {
+        std::shared_ptr<std::promise<void>> p;
+        ~Releaser() {
+            try {
+                p->set_value();
+            } catch (...) {
+            }
+        }
+    } releaser{release};
+
+    // A occupies the only worker.
+    write_frame(rpc_frame(1, "tools/call", {{"name", "block"}}));
+    ASSERT_EQ(std::future_status::ready, started_seen.wait_for(std::chrono::seconds(2)))
+        << "the blocking tool never started";
+
+    // B fills the queue; the worker is busy, so B cannot start yet.
+    write_frame(rpc_frame(2, "tools/call",
+                          {{"name", "echo"}, {"arguments", {{"text", "b"}}}}));
+    // C finds the queue full and must be answered immediately, keeping its
+    // id: HTTP says 503 {"error":"Server busy"}, which stdio cannot express.
+    write_frame(rpc_frame(3, "tools/call",
+                          {{"name", "echo"}, {"arguments", {{"text", "c"}}}}));
+    const json busy = read_frame();
+    EXPECT_EQ(3, busy.value("id", 0));
+    ASSERT_TRUE(busy.contains("error")) << busy.dump();
+    EXPECT_EQ(-32603, busy["error"].value("code", 0));
+    EXPECT_EQ("Server busy", busy["error"].value("message", ""));
+
+    // Release the worker: A finishes, then B runs; both replies follow.
+    release->set_value();
+    const json a = read_frame();
+    EXPECT_EQ(1, a.value("id", 0));
+    ASSERT_TRUE(a.contains("result")) << a.dump();
+    EXPECT_EQ("block-done", a["result"]["content"][0].value("text", ""));
+
+    const json b = read_frame();
+    EXPECT_EQ(2, b.value("id", 0));
+    ASSERT_TRUE(b.contains("result")) << b.dump();
+    EXPECT_EQ("b", b["result"]["content"][0].value("text", ""));
+}
+
+TEST_F(StdioTest, StdoutStaysCleanWithDebugLogging) {
+    set_log_level(log_level::debug);
+
+    // Capture the server's stderr through a pipe, the same way the session
+    // logging tests do.
+    int err_pipe[2];
+    ASSERT_EQ(0, pipe(err_pipe));
+    const int saved_fd2 = dup(2);
+    ASSERT_GE(saved_fd2, 0);
+    ASSERT_NE(-1, dup2(err_pipe[1], 2));
+    close(err_pipe[1]);
+    struct Fd2Restorer {
+        int saved;
+        ~Fd2Restorer() {
+            dup2(saved, 2);
+            close(saved);
+        }
+    };
+
+    {
+        // The restore must happen before the drain: EOF on the pipe needs
+        // every write reference gone, and fd 2 holds one until the restore.
+        Fd2Restorer restorer{saved_fd2};
+
+        srv_ = make_server();
+        auto chatty = tool_builder("chatty")
+            .with_description("Chatty")
+            .with_string_param("text", "text")
+            .build();
+        srv_->register_tool(chatty,
+                            [srv = srv_.get()](const json&, const std::string& sid) -> json {
+                                LOG_DEBUG("chatty marker fired");
+                                srv->send_log(sid, "error", "chatty", json("a log line"));
+                                return json::array(
+                                    {{{"type", "text"}, {"text", "chatty"}}});
+                            });
+        run_stdio();
+        handshake();
+
+        write_frame(rpc_frame(1, "tools/call",
+                              {{"name", "chatty"}, {"arguments", {{"text", "go"}}}}));
+
+        // Every line on the output fd is a JSON-RPC message: first the log
+        // notification the tool sent, then the tool result. Guards keep a
+        // failing assertion a clean test failure instead of an exception
+        // thrown out of the test body.
+        const json log_note = read_frame();
+        ASSERT_TRUE(log_note.is_object()) << "expected a JSON object on stdout";
+        EXPECT_EQ("notifications/message", log_note.value("method", ""));
+        const json log_params =
+            log_note.contains("params") ? log_note["params"] : json::object();
+        EXPECT_EQ("error", log_params.value("level", ""));
+        EXPECT_FALSE(log_note.contains("id"));
+
+        const json result = read_frame();
+        ASSERT_TRUE(result.is_object()) << "expected a JSON object on stdout";
+        EXPECT_EQ(1, result.value("id", 0));
+        EXPECT_TRUE(result.contains("result"));
+        expect_quiet(100);
+    }
+
+    std::string captured;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(err_pipe[0], buf, sizeof(buf))) > 0) {
+        captured.append(buf, static_cast<size_t>(n));
+    }
+    close(err_pipe[0]);
+    EXPECT_NE(captured.find("chatty marker fired"), std::string::npos)
+        << "debug logging must reach stderr, never the stdout stream";
+
+    set_log_level(log_level::info);
+}
+
+TEST_F(StdioTest, SendProgressAndLogArriveBeforeResult) {
+    srv_ = make_server();
+    auto emitter = tool_builder("emit")
+        .with_description("Emits")
+        .with_string_param("text", "text")
+        .build();
+    srv_->register_tool(emitter,
+                        [srv = srv_.get()](const json&, const std::string& sid) -> json {
+                            srv->send_progress(sid, "tok-1", 1, 2, "halfway");
+                            srv->send_log(sid, "error", "emit", json("oops"));
+                            return json::array(
+                                {{{"type", "text"}, {"text", "done"}}});
+                        });
+    run_stdio();
+    handshake();
+
+    write_frame(rpc_frame(1, "tools/call",
+                          {{"name", "emit"}, {"arguments", {{"text", "go"}}}}));
+
+    // Server-to-client notifications the tool sent arrive before its
+    // result, in call order. Guards keep a failing assertion a clean test
+    // failure instead of an exception thrown out of the test body.
+    const json progress = read_frame();
+    ASSERT_TRUE(progress.is_object()) << "expected a JSON object on stdout";
+    EXPECT_EQ("notifications/progress", progress.value("method", ""));
+    const json progress_params =
+        progress.contains("params") ? progress["params"] : json::object();
+    EXPECT_EQ("tok-1", progress_params.value("progressToken", ""));
+    EXPECT_EQ(1, progress_params.value("progress", 0));
+    EXPECT_EQ(2, progress_params.value("total", 0));
+    EXPECT_EQ("halfway", progress_params.value("message", ""));
+
+    const json log_note = read_frame();
+    ASSERT_TRUE(log_note.is_object()) << "expected a JSON object on stdout";
+    EXPECT_EQ("notifications/message", log_note.value("method", ""));
+    const json log_params =
+        log_note.contains("params") ? log_note["params"] : json::object();
+    EXPECT_EQ("error", log_params.value("level", ""));
+    EXPECT_EQ("emit", log_params.value("logger", ""));
+
+    const json result = read_frame();
+    EXPECT_EQ(1, result.value("id", 0));
+    ASSERT_TRUE(result.contains("result"));
+    EXPECT_EQ("done", result["result"]["content"][0].value("text", ""));
 }
 
 } // namespace
