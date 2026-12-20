@@ -716,8 +716,8 @@ namespace mcp {
 server::server(const server::configuration& conf)
     : host_(conf.host)
     , port_(conf.port)
-    , name_(conf.name)
-    , version_(conf.version)
+    , registry_(std::make_shared<registry>(
+          registry{conf.name, conf.version, json(), {}, {}, {}, {}, {}}))
     , sse_endpoint_(conf.sse_endpoint)
     , msg_endpoint_(conf.msg_endpoint)
     , mcp_endpoint_(conf.mcp_endpoint)
@@ -1080,18 +1080,24 @@ bool server::is_running() const {
 
 void server::set_server_info(const std::string& name, const std::string& version) {
     std::lock_guard<std::mutex> lock(mutex_);
-    name_ = name;
-    version_ = version;
+    auto next = std::make_shared<registry>(*registry_);
+    next->name = name;
+    next->version = version;
+    registry_ = std::move(next);
 }
 
 void server::set_capabilities(const json& capabilities) {
     std::lock_guard<std::mutex> lock(mutex_);
-    capabilities_ = capabilities;
+    auto next = std::make_shared<registry>(*registry_);
+    next->capabilities = capabilities;
+    registry_ = std::move(next);
 }
 
 void server::set_instructions(const std::string& instructions) {
     std::lock_guard<std::mutex> lock(mutex_);
-    instructions_ = instructions;
+    auto next = std::make_shared<registry>(*registry_);
+    next->instructions = instructions;
+    registry_ = std::move(next);
 }
 
 void server::register_method(const std::string& method, method_handler handler) {
@@ -1139,7 +1145,9 @@ static bool match_uri_template(const std::string& tmpl,
 
 void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
     std::lock_guard<std::mutex> lock(mutex_);
-    resources_[path] = resource;
+    auto next = std::make_shared<registry>(*registry_);
+    next->resources[path] = resource;
+    registry_ = std::move(next);
 
     // Register methods for resource access
     if (method_handlers_.find("resources/read") == method_handlers_.end()) {
@@ -1150,16 +1158,18 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
 
             std::string uri = params["uri"];
 
+            auto reg = snapshot();
+
             // Try static resources first
-            auto it = resources_.find(uri);
-            if (it != resources_.end()) {
+            auto it = reg->resources.find(uri);
+            if (it != reg->resources.end()) {
                 json contents = json::array();
                 contents.push_back(it->second->read());
                 return json{{"contents", contents}};
             }
 
             // Try resource templates
-            for (const auto& tmpl : resource_templates_) {
+            for (const auto& tmpl : reg->resource_templates) {
                 std::map<std::string, std::string> uri_params;
                 if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
                     json result = tmpl.handler(uri, uri_params, session_id);
@@ -1182,9 +1192,10 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
                 try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
             }
 
+            auto reg = snapshot();
             json resources = json::array();
             size_t idx = 0;
-            for (const auto& [uri, res] : resources_) {
+            for (const auto& [uri, res] : reg->resources) {
                 if (idx >= start && resources.size() < page_size) {
                     resources.push_back(res->get_metadata());
                 }
@@ -1192,7 +1203,7 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
             }
 
             json result = {{"resources", resources}};
-            if (start + page_size < resources_.size()) {
+            if (start + page_size < reg->resources.size()) {
                 result["nextCursor"] = std::to_string(start + page_size);
             }
             return result;
@@ -1206,8 +1217,9 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
             }
             
             std::string uri = params["uri"];
-            auto it = resources_.find(uri);
-            if (it == resources_.end()) {
+            auto reg = snapshot();
+            auto it = reg->resources.find(uri);
+            if (it == reg->resources.end()) {
                 throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
             }
             
@@ -1232,9 +1244,10 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
                 try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
             }
 
+            auto reg = snapshot();
             json templates_json = json::array();
-            for (size_t i = start; i < resource_templates_.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = resource_templates_[i];
+            for (size_t i = start; i < reg->resource_templates.size() && templates_json.size() < page_size; i++) {
+                const auto& tmpl = reg->resource_templates[i];
                 templates_json.push_back({
                     {"uriTemplate", tmpl.uri_template},
                     {"name", tmpl.name},
@@ -1244,7 +1257,7 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
             }
 
             json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < resource_templates_.size()) {
+            if (start + page_size < reg->resource_templates.size()) {
                 result["nextCursor"] = std::to_string(start + page_size);
             }
             return result;
@@ -1260,7 +1273,10 @@ void server::register_resource_template(
     resource_template_handler handler)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    resource_templates_.push_back({uri_template, name, mime_type, description, std::move(handler)});
+    auto next = std::make_shared<registry>(*registry_);
+    next->resource_templates.push_back(
+        {uri_template, name, mime_type, description, std::move(handler)});
+    registry_ = std::move(next);
 
     // Ensure resource read/list/template handlers are registered
     // (they may already exist if register_resource was called first)
@@ -1272,13 +1288,14 @@ void server::register_resource_template(
                 throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
             }
             std::string uri = params["uri"];
-            auto it = resources_.find(uri);
-            if (it != resources_.end()) {
+            auto reg = snapshot();
+            auto it = reg->resources.find(uri);
+            if (it != reg->resources.end()) {
                 json contents = json::array();
                 contents.push_back(it->second->read());
                 return json{{"contents", contents}};
             }
-            for (const auto& tmpl : resource_templates_) {
+            for (const auto& tmpl : reg->resource_templates) {
                 std::map<std::string, std::string> uri_params;
                 if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
                     json result = tmpl.handler(uri, uri_params, session_id);
@@ -1299,9 +1316,10 @@ void server::register_resource_template(
                 try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
             }
 
+            auto reg = snapshot();
             json templates_json = json::array();
-            for (size_t i = start; i < resource_templates_.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = resource_templates_[i];
+            for (size_t i = start; i < reg->resource_templates.size() && templates_json.size() < page_size; i++) {
+                const auto& tmpl = reg->resource_templates[i];
                 templates_json.push_back({
                     {"uriTemplate", tmpl.uri_template},
                     {"name", tmpl.name},
@@ -1311,7 +1329,7 @@ void server::register_resource_template(
             }
 
             json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < resource_templates_.size()) {
+            if (start + page_size < reg->resource_templates.size()) {
                 result["nextCursor"] = std::to_string(start + page_size);
             }
             return result;
@@ -1321,7 +1339,9 @@ void server::register_resource_template(
 
 void server::register_tool(const tool& tool, tool_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
-    tools_[tool.name] = std::make_pair(tool, handler);
+    auto next = std::make_shared<registry>(*registry_);
+    next->tools[tool.name] = std::make_pair(tool, handler);
+    registry_ = std::move(next);
     
     // Register methods for tool listing and calling
     if (method_handlers_.find("tools/list") == method_handlers_.end()) {
@@ -1332,9 +1352,10 @@ void server::register_tool(const tool& tool, tool_handler handler) {
                 try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
             }
 
+            auto reg = snapshot();
             json tools_json = json::array();
             size_t idx = 0;
-            for (const auto& [name, tool_pair] : tools_) {
+            for (const auto& [name, tool_pair] : reg->tools) {
                 if (idx >= start && tools_json.size() < page_size) {
                     tools_json.push_back(tool_pair.first.to_json());
                 }
@@ -1342,7 +1363,7 @@ void server::register_tool(const tool& tool, tool_handler handler) {
             }
 
             json result = {{"tools", tools_json}};
-            if (start + page_size < tools_.size()) {
+            if (start + page_size < reg->tools.size()) {
                 result["nextCursor"] = std::to_string(start + page_size);
             }
             return result;
@@ -1368,8 +1389,9 @@ void server::register_tool(const tool& tool, tool_handler handler) {
             }
 
             std::string tool_name = params["name"];
-            auto it = tools_.find(tool_name);
-            if (it == tools_.end()) {
+            auto reg = snapshot();
+            auto it = reg->tools.find(tool_name);
+            if (it == reg->tools.end()) {
                 return tool_error("Tool not found: " + tool_name);
             }
 
@@ -1434,7 +1456,9 @@ void server::register_tool(const tool& tool, tool_handler handler) {
 
 void server::register_prompt(const prompt& prompt, prompt_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
-    prompts_[prompt.name] = std::make_pair(prompt, handler);
+    auto next = std::make_shared<registry>(*registry_);
+    next->prompts[prompt.name] = std::make_pair(prompt, handler);
+    registry_ = std::move(next);
 
     if (method_handlers_.find("prompts/list") == method_handlers_.end()) {
         method_handlers_["prompts/list"] = [this](const json& params, const std::string& session_id) -> json {
@@ -1444,9 +1468,10 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
                 try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
             }
 
+            auto reg = snapshot();
             json prompts_json = json::array();
             size_t idx = 0;
-            for (const auto& [name, prompt_pair] : prompts_) {
+            for (const auto& [name, prompt_pair] : reg->prompts) {
                 if (idx >= start && prompts_json.size() < page_size) {
                     prompts_json.push_back(prompt_pair.first.to_json());
                 }
@@ -1454,7 +1479,7 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
             }
 
             json result = {{"prompts", prompts_json}};
-            if (start + page_size < prompts_.size()) {
+            if (start + page_size < reg->prompts.size()) {
                 result["nextCursor"] = std::to_string(start + page_size);
             }
             return result;
@@ -1468,8 +1493,9 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
             }
 
             std::string prompt_name = params["name"];
-            auto it = prompts_.find(prompt_name);
-            if (it == prompts_.end()) {
+            auto reg = snapshot();
+            auto it = reg->prompts.find(prompt_name);
+            if (it == reg->prompts.end()) {
                 throw mcp_exception(error_code::invalid_params, "Prompt not found: " + prompt_name);
             }
 
@@ -1496,14 +1522,19 @@ void server::register_session_open(const std::string& key, session_open_handler 
 }
 
 std::vector<tool> server::get_tools() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto reg = snapshot();
     std::vector<tool> tools;
-    
-    for (const auto& [name, tool_pair] : tools_) {
+
+    for (const auto& [name, tool_pair] : reg->tools) {
         tools.push_back(tool_pair.first);
     }
-    
+
     return tools;
+}
+
+std::shared_ptr<const server::registry> server::snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return registry_;
 }
 
 std::string server::nesting_error(const std::string& text) const {
@@ -2596,6 +2627,10 @@ json server::handle_initialize(const request& req,
                                const std::string& remote_addr) {
     const json& params = req.params;
 
+    // One snapshot for everything this function reads from the registry:
+    // the answer describes a single consistent registration state.
+    auto reg = snapshot();
+
     // Version negotiation
     if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string()) {
         LOG_ERROR("Missing or invalid protocolVersion parameter");
@@ -2642,8 +2677,8 @@ json server::handle_initialize(const request& req,
     
     // Return server info and capabilities
     json server_info = {
-        {"name", name_},
-        {"version", version_}
+        {"name", reg->name},
+        {"version", reg->version}
     };
 
     {
@@ -2686,12 +2721,12 @@ json server::handle_initialize(const request& req,
 
     json result = {
         {"protocolVersion", negotiated_version},
-        {"capabilities", capabilities_},
+        {"capabilities", reg->capabilities},
         {"serverInfo", server_info}
     };
 
-    if (!instructions_.empty()) {
-        result["instructions"] = instructions_;
+    if (!reg->instructions.empty()) {
+        result["instructions"] = reg->instructions;
     }
 
     LOG_INFO("Initialization successful, waiting for notifications/initialized notification");

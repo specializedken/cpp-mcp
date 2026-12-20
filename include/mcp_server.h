@@ -753,10 +753,6 @@ public:
 private:
     std::string host_;
     int port_;
-    std::string name_;
-    std::string version_;
-    json capabilities_;
-    std::string instructions_;
 
     // The HTTP server
     std::unique_ptr<httplib::Server> http_server_;
@@ -798,9 +794,6 @@ private:
     // Notification handlers
     std::map<std::string, notification_handler> notification_handlers_;
     
-    // Resources map (path -> resource)
-    std::map<std::string, std::shared_ptr<resource>> resources_;
-
     // Resource templates (2025-03-26 spec)
     struct resource_template_entry {
         std::string uri_template;
@@ -809,13 +802,30 @@ private:
         std::string description;
         resource_template_handler handler;
     };
-    std::vector<resource_template_entry> resource_templates_;
 
-    // Tools map (name -> handler)
-    std::map<std::string, std::pair<tool, tool_handler>> tools_;
+    // The whole registration state in one immutable value: everything the
+    // register_* and set_* calls write and everything the built-in method
+    // handlers read. The server keeps a shared_ptr<const registry> and swaps
+    // in a modified copy on every write, so readers never see half-updated
+    // state and never block. Registration is rare compared to request
+    // handling, so the copy on write costs nothing worth worrying about.
+    struct registry {
+        std::string name;
+        std::string version;
+        json capabilities;
+        std::string instructions;
+        std::map<std::string, std::pair<tool, tool_handler>> tools;
+        std::map<std::string, std::shared_ptr<resource>> resources;
+        std::vector<resource_template_entry> resource_templates;
+        std::map<std::string, std::pair<prompt, prompt_handler>> prompts;
+    };
 
-    // Prompts map (name -> {prompt, handler})
-    std::map<std::string, std::pair<prompt, prompt_handler>> prompts_;
+    // The current registration state, replaced wholesale on every change.
+    std::shared_ptr<const registry> registry_;
+
+    // The current registry: the pointer is copied under mutex_ and the
+    // registry itself is immutable, so callers can work on it lock-free.
+    std::shared_ptr<const registry> snapshot() const;
 
     // Authentication handler
     auth_handler auth_handler_;
