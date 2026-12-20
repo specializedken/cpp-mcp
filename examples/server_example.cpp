@@ -124,6 +124,9 @@ int main() {
     mcp::server::configuration srv_conf;
     srv_conf.host = "localhost";
     srv_conf.port = 8888;
+    // The bundled sse_client example speaks the legacy HTTP+SSE transport;
+    // enable it so the two examples work together out of the box.
+    srv_conf.enable_legacy_sse_transport = true;
     // srv_conf.threadpool_size = 1;
     // srv_conf.ssl.server_cert_path = "./server.cert.pem";
     // srv_conf.ssl.server_private_key_path = "./server.key.pem";

@@ -466,7 +466,7 @@ public:
         std::vector<std::string> allowed_hosts;
 
         /** Enable the deprecated 2024-11-05 HTTP+SSE transport endpoints */
-        bool enable_legacy_sse_transport{ true };
+        bool enable_legacy_sse_transport{ false };
 
         /**
          * When true (the default), POST /mcp must carry an Accept header
@@ -858,7 +858,7 @@ private:
     std::vector<std::string> allowed_hosts_;
 
     // Enable deprecated legacy HTTP+SSE endpoints
-    bool enable_legacy_sse_transport_ = true;
+    bool enable_legacy_sse_transport_ = false;
 
     // Whether POST /mcp must carry a spec-compliant Accept header
     bool require_accept_header_ = true;

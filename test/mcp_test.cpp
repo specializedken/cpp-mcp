@@ -271,6 +271,11 @@ protected:
         conf.port = port_;
         conf.name = "TestServer";
         conf.version = "1.0.0";
+        // The legacy transport is off by default; this fixture's tests
+        // (SseEndpointReturnsEventStream, RejectLegacyUnknownSession, ...)
+        // exercise it, and SessionLimitEnforced needs a known small limit.
+        conf.enable_legacy_sse_transport = true;
+        conf.max_sessions = 10;
 
         srv_ = std::make_unique<server>(conf);
 
@@ -1187,6 +1192,9 @@ struct AuthServer {
         conf.host = "127.0.0.1";
         conf.port = port;
         conf.name = "AuthServer";
+        // LegacyFailureIncludesCorsHeaders exercises the legacy /message
+        // endpoint, which is off by default.
+        conf.enable_legacy_sse_transport = true;
         conf.allowed_origins = std::move(allowed_origins);
         conf.auth_resource_metadata_url = std::move(resource_metadata_url);
         srv = std::make_unique<server>(conf);
@@ -2074,6 +2082,44 @@ TEST(LegacySseTransport, CanBeDisabled) {
     srv.stop();
 }
 
+TEST(LegacySseTransport, DisabledByDefault) {
+    int port = next_port();
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    // Nothing else set: the legacy transport is off by default now.
+    server srv(conf);
+    srv.start(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(2);
+    cli.set_read_timeout(2);
+
+    auto sse = cli.Get("/sse");
+    ASSERT_TRUE(sse);
+    EXPECT_EQ(sse->status, 404);
+
+    auto message = cli.Post("/message?session_id=missing", "{}", "application/json");
+    ASSERT_TRUE(message);
+    EXPECT_EQ(message->status, 404);
+
+    srv.stop();
+}
+
+// ===========================================================================
+// Configuration Defaults
+// ===========================================================================
+
+TEST(ConfigurationDefaults, SecureValues) {
+    // The CMake defaults (MCP_MAX_SESSIONS, MCP_SESSION_TIMEOUT) feed the
+    // configuration struct through macros; a change to either default has
+    // to be deliberate, and this test is where it shows up.
+    server::configuration conf;
+    EXPECT_EQ(conf.max_sessions, 64u);
+    EXPECT_EQ(conf.session_timeout, 300u);
+}
+
 // ===========================================================================
 // Progress & Cancellation
 // ===========================================================================
@@ -2115,6 +2161,8 @@ protected:
         conf.port = port_;
         conf.name = "SseTestServer";
         conf.version = "1.0.0";
+        // sse_client speaks the legacy HTTP+SSE transport, off by default.
+        conf.enable_legacy_sse_transport = true;
 
         srv_ = std::make_unique<server>(conf);
         srv_->set_capabilities({{"tools", {{"listChanged", true}}}});
@@ -2175,7 +2223,7 @@ TEST_F(SseClientTest, DISABLED_ServerCapabilities) {
 // ===========================================================================
 
 TEST_F(ServerTest, SessionLimitEnforced) {
-    // Default MCP_MAX_SESSIONS is 10. Fill them up via Streamable HTTP.
+    // The fixture pins max_sessions to 10. Fill them up via Streamable HTTP.
     std::vector<std::string> sessions;
     for (int i = 0; i < 10; i++) {
         auto [sid, body] = mcp_initialize(*cli_);
