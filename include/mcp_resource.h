@@ -18,6 +18,7 @@
 #include <map>
 #include <ctime>
 #include <utility>
+#include <mutex>
 
 namespace mcp {
 
@@ -63,6 +64,10 @@ public:
  * 
  * The text_resource class provides a base implementation for resources
  * that contain text content.
+ *
+ * Instances are shared by every request that touches them, so the mutable
+ * state is guarded by a mutex and concurrent reads are safe. The mutex
+ * member also implicitly deletes the copy operations.
  */
 class text_resource : public resource {
 public:
@@ -115,12 +120,21 @@ public:
     std::string get_text() const;
 
 protected:
+    // Immutable after construction: these do not need the mutex.
     std::string uri_;
     std::string name_;
     std::string mime_type_;
     std::string description_;
-    std::string text_;
+
+    // Mutable state guarded by mutex_. The mutex is protected, not private,
+    // so file_resource can share this one lock per object for its own
+    // mutable state (last_modified_) as well. text_ is mutable because
+    // file_resource::read() - const, per the base class interface - refreshes
+    // the cached content from the file under the same lock instead of going
+    // through a const_cast.
+    mutable std::string text_;
     mutable bool modified_;
+    mutable std::mutex mutex_;
 };
 
 /**
@@ -129,6 +143,10 @@ protected:
  * 
  * The binary_resource class provides a base implementation for resources
  * that contain binary content.
+ *
+ * Instances are shared by every request that touches them, so the mutable
+ * state is guarded by a mutex and concurrent reads are safe. The mutex
+ * member also implicitly deletes the copy operations.
  */
 class binary_resource : public resource {
 public:
@@ -178,16 +196,28 @@ public:
     /**
      * @brief Get the binary content of the resource
      * @return The binary content
+     *
+     * Note: the returned reference escapes the lock that guards data_. It
+     * stays valid only until the next call to set_data() and must not be
+     * read concurrently with one. The signature is kept for compatibility;
+     * nothing outside this class currently calls it.
      */
     const std::vector<uint8_t>& get_data() const;
 
 protected:
+    // Immutable after construction: these do not need the mutex.
     std::string uri_;
     std::string name_;
     std::string mime_type_;
     std::string description_;
+
+    // Mutable state guarded by mutex_.
     std::vector<uint8_t> data_;
     mutable bool modified_;
+
+private:
+    // Nothing derives from binary_resource, so this mutex is private.
+    mutable std::mutex mutex_;
 };
 
 /**
@@ -195,6 +225,10 @@ protected:
  * @brief Resource for file system operations
  * 
  * The file_resource class provides access to files as resources.
+ *
+ * It adds its own mutable state (last_modified_) on top of text_resource
+ * and guards everything with the protected mutex_ inherited from
+ * text_resource, so one lock covers the whole object.
  */
 class file_resource : public text_resource {
 public:

@@ -74,6 +74,7 @@ json text_resource::get_metadata() const {
 }
 
 json text_resource::read() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     modified_ = false;
     return {
         {"uri", uri_},
@@ -83,6 +84,7 @@ json text_resource::read() const {
 }
 
 bool text_resource::is_modified() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return modified_;
 }
 
@@ -91,6 +93,7 @@ std::string text_resource::get_uri() const {
 }
 
 void text_resource::set_text(const std::string& text) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (text_ != text) {
         text_ = text;
         modified_ = true;
@@ -98,6 +101,7 @@ void text_resource::set_text(const std::string& text) {
 }
 
 std::string text_resource::get_text() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return text_;
 }
 
@@ -119,6 +123,7 @@ json binary_resource::get_metadata() const {
 }
 
 json binary_resource::read() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     modified_ = false;
     
     // Base64 encode the binary data
@@ -135,6 +140,7 @@ json binary_resource::read() const {
 }
 
 bool binary_resource::is_modified() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return modified_;
 }
 
@@ -143,6 +149,7 @@ std::string binary_resource::get_uri() const {
 }
 
 void binary_resource::set_data(const uint8_t* data, size_t size) {
+    std::lock_guard<std::mutex> lock(mutex_);
     data_.resize(size);
     if (size > 0) {
         std::memcpy(data_.data(), data, size);
@@ -173,6 +180,11 @@ file_resource::file_resource(const std::string& file_path,
 }
 
 json file_resource::read() const {
+    // One lock covers the whole refresh: reading the file, updating the
+    // inherited text state and recording the file's mtime must happen
+    // atomically with respect to concurrent readers of the same object.
+    std::lock_guard<std::mutex> lock(mutex_);
+
     // Read file content
     std::ifstream file(file_path_, std::ios::binary);
     if (!file) {
@@ -182,24 +194,25 @@ json file_resource::read() const {
     
     std::stringstream buffer;
     buffer << file.rdbuf();
-    
-    // Update text content
-    const_cast<file_resource*>(this)->set_text(buffer.str());
-    
-    // Update last modified time
+    const std::string content = buffer.str();
+
+    // Update text content and remember the file's mtime as part of the
+    // same locked update, then mark the resource as not modified. (The old
+    // code wrote these through a const_cast from a const read(); the
+    // protected mutex_ makes the plain writes safe here.)
+    text_ = content;
     last_modified_ = file_last_write_time(file_path_);
-    
-    // Mark as not modified after read
     modified_ = false;
     
     return {
         {"uri", uri_},
         {"mimeType", mime_type_},
-        {"text", text_}
+        {"text", content}
     };
 }
 
 bool file_resource::is_modified() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!file_exists(file_path_)) {
         return true; // File was deleted
     }

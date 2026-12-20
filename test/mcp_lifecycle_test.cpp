@@ -820,6 +820,416 @@ TEST_F(LifecycleTest, LegacyMessageRejectsNullId) {
     ASSERT_EQ(202, post(rpc_request("notifications/probe", json::object(), nullptr))->status);
 }
 
+// ===========================================================================
+// Registry concurrency
+//
+// Registering a tool, resource or prompt -- or changing the server info --
+// while requests are in flight must be safe: a reader must not observe half
+// updated state, and replacing a registration must not destroy the handler
+// that is running. Each test here hammers one part of the registry from
+// several threads while another thread mutates it. A data race shows up as
+// a ThreadSanitizer report; a destroyed running handler shows up as a crash.
+// ===========================================================================
+
+// Tuned for concurrency tests: unlimited sessions (the initialize test
+// creates many), enough HTTP workers for several client threads, and its own
+// port range so it never collides with the LifecycleTest ports above.
+class RegistryRaceTest : public ::testing::Test {
+  protected:
+    void SetUp() override {
+        static int next_port = 9600;
+        conf.host = "127.0.0.1";
+        conf.port = next_port++;
+        conf.max_sessions = 0; // unlimited
+        conf.session_timeout = 0;
+        conf.http_thread_pool_size = 16;
+        conf.threadpool_size = 4;
+        srv = std::make_unique<server>(conf);
+        ASSERT_TRUE(srv->start(false));
+    }
+    void TearDown() override {
+        if (srv) {
+            srv->stop();
+        }
+    }
+
+    // Initialize one session over Streamable HTTP and mark it initialized.
+    std::string initialize_session(httplib::Client& cli) {
+        auto res = cli.Post("/mcp", initialize_request().dump(), "application/json");
+        if (!res || res->status != 200 || !res->has_header("Mcp-Session-Id")) {
+            return {};
+        }
+        const auto sid = res->get_header_value("Mcp-Session-Id");
+        auto notice = cli.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                               rpc_request("notifications/initialized", json::object(), nullptr)
+                                   .dump(),
+                               "application/json");
+        return notice && notice->status == 202 ? sid : std::string{};
+    }
+
+    server::configuration conf;
+    std::unique_ptr<server> srv;
+};
+
+TEST_F(RegistryRaceTest, ConcurrentRegisterToolsWhileCalling) {
+    tool base;
+    base.name = "race-base";
+    base.description = "replaced while being called";
+    base.parameters_schema = {{"type", "object"}};
+    srv->register_tool(base, [](const json&, const std::string&) -> json {
+        return json::array();
+    });
+
+    httplib::Client admin(conf.host, conf.port);
+    admin.set_connection_timeout(2);
+    admin.set_read_timeout(5);
+    const auto sid = initialize_session(admin);
+    ASSERT_FALSE(sid.empty());
+
+    std::atomic<bool> registering{true};
+    std::atomic<int> failures{0};
+
+    // Half the threads call the tool that keeps being replaced, the other
+    // half list while the registry grows. Every client gets its own thread
+    // and its own connection: httplib clients are not safe to share.
+    auto worker = [&](int idx) {
+        httplib::Client client(conf.host, conf.port);
+        client.set_connection_timeout(2);
+        client.set_read_timeout(5);
+        const bool call = idx % 2 == 0;
+        int id = (idx + 1) * 10000000; // disjoint per thread, unique in flight
+        while (registering.load()) {
+            json req = {{"jsonrpc", "2.0"},
+                        {"method", call ? "tools/call" : "tools/list"},
+                        {"params", call ? json{{"name", "race-base"}} : json::object()},
+                        {"id", ++id}};
+            auto res = client.Post("/mcp", {{"Mcp-Session-Id", sid}}, req.dump(),
+                                   "application/json");
+            if (!res || res->status != 200) {
+                ++failures;
+                continue;
+            }
+            auto body = json::parse(res->body, nullptr, false);
+            if (body.is_discarded() || !body.contains("result")) {
+                ++failures;
+                continue;
+            }
+            if (call && body["result"].value("isError", true)) {
+                ++failures;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back(worker, i);
+    }
+
+    // Grow the registry while the calls run, then keep replacing one tool.
+    std::set<std::string> expected;
+    expected.insert("race-base");
+    for (int i = 0; i < 200; ++i) {
+        tool t;
+        t.name = "race-" + std::to_string(i);
+        t.description = "registered while the server runs";
+        t.parameters_schema = {{"type", "object"}};
+        srv->register_tool(t, [](const json&, const std::string&) -> json {
+            return json::array();
+        });
+        expected.insert(t.name);
+    }
+    for (int i = 0; i < 200; ++i) {
+        srv->register_tool(base, [](const json&, const std::string&) -> json {
+            return json::array();
+        });
+    }
+    registering = false;
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(0, failures.load());
+    EXPECT_EQ(expected.size(), srv->get_tools().size());
+
+    // The final listing holds every tool exactly once.
+    auto res = admin.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                          rpc_request("tools/list").dump(), "application/json");
+    ASSERT_TRUE(res);
+    ASSERT_EQ(200, res->status);
+    auto tools = json::parse(res->body)["result"]["tools"];
+    ASSERT_EQ(expected.size(), tools.size());
+    std::set<std::string> listed;
+    for (const auto& t : tools) {
+        listed.insert(t["name"].get<std::string>());
+    }
+    EXPECT_EQ(expected, listed);
+}
+
+TEST_F(RegistryRaceTest, ReplacingRunningToolKeepsOldHandler) {
+    httplib::Client admin(conf.host, conf.port);
+    admin.set_connection_timeout(2);
+    admin.set_read_timeout(5);
+    const auto sid = initialize_session(admin);
+    ASSERT_FALSE(sid.empty());
+
+    struct shared_state {
+        std::promise<void> entered;
+        std::promise<void> release;
+    };
+    auto state = std::make_shared<shared_state>();
+    auto entered = state->entered.get_future();
+    auto release = state->release.get_future().share();
+
+    tool swap;
+    swap.name = "swap";
+    swap.description = "handler replaced while running";
+    swap.parameters_schema = {{"type", "object"}};
+    srv->register_tool(swap, [state, release](const json&, const std::string&) -> json {
+        state->entered.set_value();
+        release.wait();
+        return json::array({{{"type", "text"}, {"text", "old"}}});
+    });
+
+    auto call = std::async(std::launch::async, [this, sid] {
+        httplib::Client client(conf.host, conf.port);
+        client.set_connection_timeout(2);
+        client.set_read_timeout(5);
+        return client.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                           rpc_request("tools/call", {{"name", "swap"}}, 7).dump(),
+                           "application/json");
+    });
+    // Declared after the future: if an assertion below fails, this still
+    // releases the blocked handler instead of hanging the test.
+    struct release_on_exit {
+        std::shared_ptr<shared_state> state;
+        ~release_on_exit() {
+            try {
+                state->release.set_value();
+            } catch (const std::future_error&) {
+            }
+        }
+    } guard{state};
+
+    ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+
+    // Replace the tool while its old handler is still running: the running
+    // handler must finish with its own result, untouched by the replacement.
+    srv->register_tool(swap, [](const json&, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", "new"}}});
+    });
+
+    state->release.set_value();
+    ASSERT_EQ(std::future_status::ready, call.wait_for(std::chrono::seconds(3)));
+    auto res = call.get();
+    ASSERT_TRUE(res);
+    ASSERT_EQ(200, res->status);
+    auto body = json::parse(res->body);
+    ASSERT_TRUE(body.contains("result"));
+    EXPECT_FALSE(body["result"].value("isError", true));
+    ASSERT_EQ(1u, body["result"]["content"].size());
+    EXPECT_EQ("old", body["result"]["content"][0]["text"]);
+
+    // A fresh call runs the replacement handler.
+    auto next = admin.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                           rpc_request("tools/call", {{"name", "swap"}}, 8).dump(),
+                           "application/json");
+    ASSERT_TRUE(next);
+    ASSERT_EQ(200, next->status);
+    auto next_body = json::parse(next->body);
+    ASSERT_TRUE(next_body.contains("result"));
+    ASSERT_EQ(1u, next_body["result"]["content"].size());
+    EXPECT_EQ("new", next_body["result"]["content"][0]["text"]);
+}
+
+TEST_F(RegistryRaceTest, ConcurrentRegisterResourceWhileReading) {
+    const std::string uri = "race://item";
+    auto initial = std::make_shared<text_resource>(uri, "item", "text/plain", "race");
+    initial->set_text("v0");
+    srv->register_resource(uri, initial);
+
+    httplib::Client admin(conf.host, conf.port);
+    admin.set_connection_timeout(2);
+    admin.set_read_timeout(5);
+    const auto sid = initialize_session(admin);
+    ASSERT_FALSE(sid.empty());
+
+    std::atomic<bool> registering{true};
+    std::atomic<int> failures{0};
+    auto worker = [&](int idx) {
+        httplib::Client client(conf.host, conf.port);
+        client.set_connection_timeout(2);
+        client.set_read_timeout(5);
+        // Disjoint per thread: concurrent requests sharing an id in one
+        // session are rejected as duplicates while they are in flight.
+        int id = (idx + 1) * 10000000;
+        while (registering.load()) {
+            auto res = client.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                                   rpc_request("resources/read", {{"uri", uri}}, ++id).dump(),
+                                   "application/json");
+            if (!res || res->status != 200) {
+                ++failures;
+                continue;
+            }
+            auto body = json::parse(res->body, nullptr, false);
+            if (body.is_discarded() || !body.contains("result") ||
+                !body["result"].contains("contents") ||
+                body["result"]["contents"].empty()) {
+                ++failures;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back(worker, i);
+    }
+
+    // Replace the resource under the readers' feet. The test keeps no
+    // reference of its own beyond the current one, so the old code can free
+    // a resource while a reader is inside read().
+    for (int i = 0; i < 1000; ++i) {
+        auto res = std::make_shared<text_resource>(uri, "item", "text/plain", "race");
+        res->set_text("v" + std::to_string(i + 1));
+        srv->register_resource(uri, res);
+    }
+    registering = false;
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(0, failures.load());
+
+    // After the churn the newest registration is what readers see.
+    auto res = admin.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                          rpc_request("resources/read", {{"uri", uri}}, 999999).dump(),
+                          "application/json");
+    ASSERT_TRUE(res);
+    ASSERT_EQ(200, res->status);
+    auto body = json::parse(res->body);
+    ASSERT_TRUE(body.contains("result"));
+    auto contents = body["result"]["contents"];
+    ASSERT_EQ(1u, contents.size());
+    EXPECT_EQ("v1000", contents[0]["text"]);
+}
+
+TEST_F(RegistryRaceTest, ConcurrentRegisterPromptWhileGetting) {
+    prompt greet;
+    greet.name = "race-greet";
+    greet.description = "replaced while read";
+    srv->register_prompt(greet, [](const json&, const std::string&) -> json {
+        return {{"messages", json::array({{{"role", "user"}, {"content", "v0"}}})}};
+    });
+
+    httplib::Client admin(conf.host, conf.port);
+    admin.set_connection_timeout(2);
+    admin.set_read_timeout(5);
+    const auto sid = initialize_session(admin);
+    ASSERT_FALSE(sid.empty());
+
+    std::atomic<bool> registering{true};
+    std::atomic<int> failures{0};
+    auto worker = [&](int idx) {
+        httplib::Client client(conf.host, conf.port);
+        client.set_connection_timeout(2);
+        client.set_read_timeout(5);
+        // Disjoint per thread: concurrent requests sharing an id in one
+        // session are rejected as duplicates while they are in flight.
+        int id = (idx + 1) * 10000000;
+        while (registering.load()) {
+            auto res = client.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                                   rpc_request("prompts/get", {{"name", "race-greet"}}, ++id)
+                                       .dump(),
+                                   "application/json");
+            if (!res || res->status != 200) {
+                ++failures;
+                continue;
+            }
+            auto body = json::parse(res->body, nullptr, false);
+            if (body.is_discarded() || !body.contains("result") ||
+                !body["result"].contains("messages")) {
+                ++failures;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back(worker, i);
+    }
+
+    for (int i = 0; i < 1000; ++i) {
+        const std::string tag = "v" + std::to_string(i + 1);
+        srv->register_prompt(greet, [tag](const json&, const std::string&) -> json {
+            return {{"messages", json::array({{{"role", "user"}, {"content", tag}}})}};
+        });
+    }
+    registering = false;
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(0, failures.load());
+
+    // After the churn the newest handler is what readers get.
+    auto res = admin.Post("/mcp", {{"Mcp-Session-Id", sid}},
+                          rpc_request("prompts/get", {{"name", "race-greet"}}, 999999).dump(),
+                          "application/json");
+    ASSERT_TRUE(res);
+    ASSERT_EQ(200, res->status);
+    auto body = json::parse(res->body);
+    ASSERT_TRUE(body.contains("result"));
+    ASSERT_EQ(1u, body["result"]["messages"].size());
+    EXPECT_EQ("v1000", body["result"]["messages"][0]["content"]);
+}
+
+TEST_F(RegistryRaceTest, InfoSettersConcurrentWithInitialize) {
+    std::atomic<bool> running{true};
+    std::atomic<int> failures{0};
+    auto worker = [&] {
+        httplib::Client client(conf.host, conf.port);
+        client.set_connection_timeout(2);
+        client.set_read_timeout(5);
+        while (running.load()) {
+            // Every initialize opens a new session, so the fixed request id
+            // is never a duplicate within one session.
+            auto res = client.Post("/mcp", initialize_request().dump(), "application/json");
+            if (!res || res->status != 200) {
+                ++failures;
+                continue;
+            }
+            auto body = json::parse(res->body, nullptr, false);
+            if (body.is_discarded() || !body.contains("result")) {
+                ++failures;
+                continue;
+            }
+            const auto& result = body["result"];
+            const bool ok = result.contains("protocolVersion") &&
+                            result["protocolVersion"].is_string() &&
+                            !result["protocolVersion"].get<std::string>().empty() &&
+                            result.contains("serverInfo") && result["serverInfo"].is_object() &&
+                            result["serverInfo"].contains("name") &&
+                            result["serverInfo"]["name"].is_string() &&
+                            !result["serverInfo"]["name"].get<std::string>().empty() &&
+                            result.contains("capabilities");
+            if (!ok) {
+                ++failures;
+            }
+        }
+    };
+    std::thread a(worker), b(worker);
+
+    // The values change while initialize reads them, so only the structure
+    // of the answer is assertable; the pass criterion is a clean TSan run.
+    for (int i = 0; i < 500; ++i) {
+        srv->set_server_info("race-info", "1." + std::to_string(i));
+        srv->set_capabilities({{"probe", i}});
+        srv->set_instructions("instructions " + std::to_string(i));
+    }
+    running = false;
+    a.join();
+    b.join();
+
+    EXPECT_EQ(0, failures.load());
+}
+
 // Destroying a server after stop() must not run the whole shutdown again.
 TEST_F(LifecycleTest, StopAfterCompletedShutdownDoesNothing) {
     testing::internal::CaptureStderr();
@@ -896,6 +1306,128 @@ TEST(FileResourceTimestamp, DetectsSameSecondEditAndUnchangedFile) {
     EXPECT_TRUE(resource.is_modified());
     EXPECT_EQ("after", resource.read()["text"]);
     EXPECT_FALSE(resource.is_modified());
+}
+#endif
+
+// A resource object is shared by every request that touches it, yet the
+// mutable bookkeeping inside the resource classes (text_, modified_,
+// last_modified_) used to be written by const read() without any lock.
+// Hammering one object from several threads while it is being updated must
+// stay race-free: every read returns a well-formed result.
+TEST(ResourceConcurrency, ConcurrentReadsDuringSetText) {
+    text_resource res("race://text", "race-text", "text/plain");
+    res.set_text("v0");
+
+    // All threads wait on the same gate so the readers and the writer are
+    // guaranteed to overlap instead of running one after another.
+    std::atomic<bool> start{false};
+    std::atomic<int> reader_failures{0};
+    constexpr int kReaderIterations = 5000;
+    constexpr int kWriterIterations = 2000;
+
+    auto reader = [&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kReaderIterations; ++i) {
+            const json result = res.read();
+            // The content changes under us while the writer runs, so only
+            // the shape of the result can be asserted.
+            if (!result.contains("uri") || result["uri"] != "race://text" ||
+                !result.contains("text") || !result["text"].is_string()) {
+                ++reader_failures;
+            }
+        }
+    };
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back(reader);
+    }
+    std::thread writer([&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kWriterIterations; ++i) {
+            res.set_text("v" + std::to_string(i));
+        }
+    });
+
+    start = true;
+    for (auto &t : readers) {
+        t.join();
+    }
+    writer.join();
+
+    EXPECT_EQ(0, reader_failures.load());
+    EXPECT_EQ("v1999", res.get_text());
+    EXPECT_NO_THROW(res.read());
+    EXPECT_FALSE(res.is_modified());
+}
+
+#ifndef _WIN32
+TEST(ResourceConcurrency, ConcurrentReadsDuringFileRewrite) {
+    char path[] = "/tmp/cpp-mcp-resource-rewrite-XXXXXX";
+    const int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    struct remove_file {
+        const char *path;
+        ~remove_file() { unlink(path); }
+    } cleanup{path};
+    {
+        std::ofstream out(path);
+        out << "v0";
+    }
+    file_resource res(path);
+
+    std::atomic<bool> start{false};
+    std::atomic<int> reader_failures{0};
+    constexpr int kReaderIterations = 500;
+    constexpr int kWriterIterations = 200;
+
+    auto reader = [&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kReaderIterations; ++i) {
+            try {
+                const json result = res.read();
+                // The file is rewritten concurrently, so the content may be
+                // torn; only the shape of the result must hold.
+                if (!result.contains("uri") || !result.contains("text") ||
+                    !result["text"].is_string()) {
+                    ++reader_failures;
+                }
+            } catch (const mcp_exception &) {
+                ++reader_failures;
+            }
+        }
+    };
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back(reader);
+    }
+    std::thread writer([&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 1; i <= kWriterIterations; ++i) {
+            std::ofstream out(path);
+            out << "v" << i;
+        }
+    });
+
+    start = true;
+    for (auto &t : readers) {
+        t.join();
+    }
+    writer.join();
+
+    EXPECT_EQ(0, reader_failures.load());
+    EXPECT_EQ("v200", res.read()["text"]);
+    EXPECT_FALSE(res.is_modified());
 }
 #endif
 } // namespace
