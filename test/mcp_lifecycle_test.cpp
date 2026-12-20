@@ -898,4 +898,126 @@ TEST(FileResourceTimestamp, DetectsSameSecondEditAndUnchangedFile) {
     EXPECT_FALSE(resource.is_modified());
 }
 #endif
+
+// A resource object is shared by every request that touches it, yet the
+// mutable bookkeeping inside the resource classes (text_, modified_,
+// last_modified_) used to be written by const read() without any lock.
+// Hammering one object from several threads while it is being updated must
+// stay race-free: every read returns a well-formed result.
+TEST(ResourceConcurrency, ConcurrentReadsDuringSetText) {
+    text_resource res("race://text", "race-text", "text/plain");
+    res.set_text("v0");
+
+    // All threads wait on the same gate so the readers and the writer are
+    // guaranteed to overlap instead of running one after another.
+    std::atomic<bool> start{false};
+    std::atomic<int> reader_failures{0};
+    constexpr int kReaderIterations = 5000;
+    constexpr int kWriterIterations = 2000;
+
+    auto reader = [&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kReaderIterations; ++i) {
+            const json result = res.read();
+            // The content changes under us while the writer runs, so only
+            // the shape of the result can be asserted.
+            if (!result.contains("uri") || result["uri"] != "race://text" ||
+                !result.contains("text") || !result["text"].is_string()) {
+                ++reader_failures;
+            }
+        }
+    };
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back(reader);
+    }
+    std::thread writer([&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kWriterIterations; ++i) {
+            res.set_text("v" + std::to_string(i));
+        }
+    });
+
+    start = true;
+    for (auto &t : readers) {
+        t.join();
+    }
+    writer.join();
+
+    EXPECT_EQ(0, reader_failures.load());
+    EXPECT_EQ("v1999", res.get_text());
+    EXPECT_NO_THROW(res.read());
+    EXPECT_FALSE(res.is_modified());
+}
+
+#ifndef _WIN32
+TEST(ResourceConcurrency, ConcurrentReadsDuringFileRewrite) {
+    char path[] = "/tmp/cpp-mcp-resource-rewrite-XXXXXX";
+    const int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    struct remove_file {
+        const char *path;
+        ~remove_file() { unlink(path); }
+    } cleanup{path};
+    {
+        std::ofstream out(path);
+        out << "v0";
+    }
+    file_resource res(path);
+
+    std::atomic<bool> start{false};
+    std::atomic<int> reader_failures{0};
+    constexpr int kReaderIterations = 500;
+    constexpr int kWriterIterations = 200;
+
+    auto reader = [&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kReaderIterations; ++i) {
+            try {
+                const json result = res.read();
+                // The file is rewritten concurrently, so the content may be
+                // torn; only the shape of the result must hold.
+                if (!result.contains("uri") || !result.contains("text") ||
+                    !result["text"].is_string()) {
+                    ++reader_failures;
+                }
+            } catch (const mcp_exception &) {
+                ++reader_failures;
+            }
+        }
+    };
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back(reader);
+    }
+    std::thread writer([&]() {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 1; i <= kWriterIterations; ++i) {
+            std::ofstream out(path);
+            out << "v" << i;
+        }
+    });
+
+    start = true;
+    for (auto &t : readers) {
+        t.join();
+    }
+    writer.join();
+
+    EXPECT_EQ(0, reader_failures.load());
+    EXPECT_EQ("v200", res.read()["text"]);
+    EXPECT_FALSE(res.is_modified());
+}
+#endif
 } // namespace
