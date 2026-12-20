@@ -71,6 +71,9 @@ class LifecycleTest : public ::testing::Test {
         conf.session_timeout = 0;
         conf.threadpool_size = 2;
         conf.http_thread_pool_size = 4;
+        // Legacy HTTP+SSE tests (/message posts, the SSE stream helper and
+        // the sse_client reconnect test) need the endpoint, off by default.
+        conf.enable_legacy_sse_transport = true;
         srv = std::make_unique<server>(conf);
         ASSERT_TRUE(srv->start(false));
         cli = std::make_unique<httplib::Client>(conf.host, conf.port);

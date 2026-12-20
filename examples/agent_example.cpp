@@ -271,6 +271,9 @@ int main(int argc, char* argv[]) {
     mcp::server::configuration srv_conf;
     srv_conf.port = config.port;
     srv_conf.host = "localhost";
+    // The example's client is an sse_client, which speaks the legacy
+    // HTTP+SSE transport; there is no Streamable HTTP client in the repo.
+    srv_conf.enable_legacy_sse_transport = true;
 
     mcp::server server(srv_conf);
     server.set_server_info("ExampleServer", "0.1.0");

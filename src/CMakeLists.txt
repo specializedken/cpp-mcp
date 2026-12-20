@@ -18,10 +18,10 @@ add_library(${TARGET} STATIC
 
 # Defaults when included as a subdirectory without the top-level CMakeLists.txt
 if(NOT DEFINED MCP_MAX_SESSIONS)
-    set(MCP_MAX_SESSIONS 10)
+    set(MCP_MAX_SESSIONS 64)
 endif()
 if(NOT DEFINED MCP_SESSION_TIMEOUT)
-    set(MCP_SESSION_TIMEOUT 30)
+    set(MCP_SESSION_TIMEOUT 300)
 endif()
 if(NOT DEFINED MCP_SSE_KEEPALIVE_MS)
     set(MCP_SSE_KEEPALIVE_MS 30000)

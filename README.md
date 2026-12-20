@@ -5,14 +5,14 @@
 ## Core Features
 
 - **JSON-RPC 2.0 Communication**: Request/response communication based on JSON-RPC 2.0 standard
-- **Dual Transport**: Streamable HTTP (`POST/GET/DELETE /mcp`) and legacy HTTP+SSE transports
+- **Dual Transport**: Streamable HTTP (`POST/GET/DELETE /mcp`) by default, legacy HTTP+SSE on request (`enable_legacy_sse_transport`)
 - **Tools**: Register and call tools with fail-closed validation for common JSON Schema constraints
 - **Resources**: Static resources, file resources, and URI template-based dynamic resources
 - **Prompts**: Server-defined prompt templates with typed arguments
 - **Logging**: Structured log delivery to clients with per-session severity filtering
 - **Progress & Cancellation**: Progress notifications for long-running operations and request cancellation
 - **Session Management**: Configurable session limits, inactive session timeout, and SSE keepalive
-- **Public HTTP Hardening**: Bearer-token authorization hook, Origin allowlisting, bounded request bodies, bounded queues, and sanitized error responses
+- **Public HTTP Hardening**: Bearer-token authorization hook, Origin and Host allowlisting, bounded request bodies, bounded queues, and sanitized error responses
 - **Pagination**: Cursor-based pagination for `tools/list`, `resources/list`, and `prompts/list`
 - **SSL/TLS**: Optional OpenSSL support for HTTPS servers and clients
 
@@ -42,8 +42,8 @@ cmake --build build
 |--------|---------|-------------|
 | `MCP_BUILD_TESTS` | `OFF` | Build the test suite (uses Google Test via FetchContent) |
 | `MCP_SSL` | `OFF` | Enable OpenSSL support for HTTPS |
-| `MCP_MAX_SESSIONS` | `10` | Maximum concurrent sessions (0 = unlimited) |
-| `MCP_SESSION_TIMEOUT` | `30` | Inactive session timeout in seconds (0 = disabled) |
+| `MCP_MAX_SESSIONS` | `64` | Maximum concurrent sessions (0 = unlimited) |
+| `MCP_SESSION_TIMEOUT` | `300` | Inactive session timeout in seconds (0 = disabled) |
 | `MCP_SSE_KEEPALIVE_MS` | `30000` | SSE keepalive probe interval in milliseconds |
 
 These can be overridden at build time (e.g. `-DMCP_MAX_SESSIONS=50`) or at runtime via the `server::configuration` struct.
@@ -65,7 +65,7 @@ target_link_libraries(my_app PRIVATE mcp)
 The server supports two transports simultaneously:
 
 - **Streamable HTTP** (2025-03-26 onward): `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
-- **Legacy HTTP+SSE** (2024-11-05): `GET /sse` opens an SSE stream that delivers an endpoint URL, then `POST /message?session_id=...` for JSON-RPC messages.
+- **Legacy HTTP+SSE** (2024-11-05): `GET /sse` opens an SSE stream that delivers an endpoint URL, then `POST /message?session_id=...` for JSON-RPC messages. Off by default; set `enable_legacy_sse_transport = true` to serve it.
 
 ### Client (`mcp_sse_client.h`, `mcp_stdio_client.h`)
 
@@ -118,6 +118,7 @@ conf.port = 8080;
 conf.max_sessions = 20;        // Override default
 conf.session_timeout = 60;     // 60s idle timeout
 conf.allowed_origins = {"http://localhost:3000"};  // exact Origin allowlist
+conf.allowed_hosts = {"api.example.com"};          // exact Host allowlist
 conf.max_request_body_size = 1024 * 1024;
 conf.max_json_depth = 64;      // refuse deeper nesting before parsing (0 = no limit)
 conf.max_queued_tasks = 1024;
@@ -133,6 +134,29 @@ srv.set_capabilities({
 });
 ```
 
+### Origin and Host rules
+
+Every request passes a security gate before any route runs, including `OPTIONS` preflight requests and static files served by `set_mount_point`. A request that fails the gate gets HTTP 403 with a JSON-RPC error body and no CORS headers.
+
+**Origin rules** (`allowed_origins`):
+
+- A request without an `Origin` header is always allowed; this keeps non-browser clients (curl, native apps) working.
+- If the list contains `"*"`, any Origin is allowed (explicit opt-in to the old permissive behaviour).
+- Otherwise, if the list is non-empty, the Origin must match an entry exactly.
+- If the list is empty (the default), a browser Origin is allowed only when the server is bound to a loopback address (`localhost`, `127.0.0.1` or `::1`) and the Origin's host is also a loopback name, with `http` or `https` and any port. A server bound to anything else (e.g. `0.0.0.0`) with an empty list refuses every Origin.
+- The Origin value `null` (sent by sandboxed pages and `file://` documents) is refused unless the list explicitly contains `"null"` or `"*"`.
+
+**Host rules** (`allowed_hosts`, DNS-rebinding protection):
+
+- If the list contains `"*"`, the Host check is off.
+- Otherwise, if the list is non-empty, the `Host` header must match an entry case-insensitively; an entry without a port matches that host with any port, an entry with a port matches only that port.
+- If the list is empty (the default) and the server is bound to a loopback address, only `localhost`, `127.0.0.1` and `[::1]` are accepted, with or without the server's own port. A server bound to anything else does not check Host, because it cannot know its public names; set `allowed_hosts` in that case.
+- A missing `Host` header is refused whenever the check is active.
+
+**CORS headers** are sent only for requests with an Origin the rules allow: `Access-Control-Allow-Origin: *` when the list contains `"*"`, otherwise the request's own Origin plus `Vary: Origin`, along with the methods, headers and expose-header lists. Requests without an Origin get no CORS headers.
+
+Static files served by `set_mount_point` pass through this gate, but they do not go through bearer-token authorization; put them behind your own auth or a reverse proxy if they are sensitive.
+
 ### Public HTTP Deployment
 
 For browser or internet-reachable deployments, put the server behind HTTPS and configure a bearer-token validator. The library enforces `Authorization: Bearer <token>` on all HTTP transport requests when an auth handler is present; token issuance, refresh, scopes, and revocation remain application responsibilities.
@@ -142,6 +166,7 @@ mcp::server::configuration conf;
 conf.host = "0.0.0.0";
 conf.port = 8080;
 conf.allowed_origins = {"https://app.example.com"};
+conf.allowed_hosts = {"mcp.example.com"};
 conf.enable_legacy_sse_transport = false;
 conf.expose_error_details = false;
 conf.auth_resource_metadata_url =
@@ -175,11 +200,21 @@ srv.set_detailed_auth_handler(
 
 Bind sessions to a stable principal in the handler rather than to the literal access-token string; this allows short-lived access tokens to rotate without forcing a new MCP session.
 
-`allowed_origins` is exact-match DNS rebinding protection. Leave it empty only for loopback, embedded, or otherwise trusted network deployments where permissive CORS is intentional.
+`allowed_origins` and `allowed_hosts` are DNS-rebinding protection: they keep a malicious web page from driving your server through the victim's browser. On a public bind, set both to the exact origins and hostnames your deployment serves (see [Origin and Host rules](#origin-and-host-rules)); an empty `allowed_hosts` on a non-loopback bind means no Host check at all.
 
 `max_queued_http_requests` bounds memory during overload. cpp-httplib closes newly accepted sockets once this queue is full, so clients may observe a connection reset rather than an HTTP 503 response. Set it to `0` only when an upstream proxy provides a suitable connection/backpressure limit.
 
 Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
+
+### Behaviour changes
+
+The secure defaults described below differ from earlier versions. If you upgrade an existing deployment, check these:
+
+- **The legacy HTTP+SSE transport is off by default.** A default-constructed server now serves only the Streamable HTTP endpoints (`/mcp`). Restore with `enable_legacy_sse_transport = true`. Note that `mcp_sse_client` speaks the legacy transport, so a server used with that client needs the flag.
+- **An empty `allowed_origins` is no longer permissive.** Browsers talking to a loopback-bound server may still use loopback page Origins; every other Origin is refused unless listed. Restore the old behaviour with `allowed_origins = {"*"}`.
+- **`allowed_hosts` is new.** On a loopback bind it accepts only loopback Host names by default; on any other bind it is not checked. Set it explicitly for public deployments, or restore the old behaviour with `allowed_hosts = {"*"}`.
+- **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
+- **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
 
 ### Registering Tools
 
