@@ -1134,8 +1134,10 @@ private:
     // each bounded poll round, so a stop that beats the pipe setup still lands.
     std::atomic<bool> stdio_stop_requested_{false};
     // Set once start_stdio has been admitted: a server object serves the
-    // stdio transport at most once.
-    bool stdio_used_ = false;
+    // stdio transport at most once. Atomic so the early fast-path check in
+    // start_stdio_impl is a defined read; admission re-checks it under
+    // stdio_stop_pipe_mutex_ before retrieving the single-use future.
+    std::atomic<bool> stdio_used_{false};
     // Self-pipe for stop(): one byte written to wake the reader out of its
     // poll. The mutex guards close/write, which race at teardown.
     int stdio_stop_pipe_[2] = {-1, -1};

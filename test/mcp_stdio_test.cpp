@@ -1041,6 +1041,30 @@ TEST_F(StdioTest, StartRefusedWhileStdioRuns) {
     EXPECT_TRUE(ping.contains("result"));
 }
 
+TEST_F(StdioTest, SecondStartStdioAfterEofIsRefused) {
+    srv_ = make_server();
+    run_stdio();
+    wait_stdio_active();
+
+    write_frame(rpc_frame(1, "ping"));
+    close_input();
+    const json ping = read_frame();
+    EXPECT_EQ(1, ping.value("id", 0));
+    ASSERT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(2)))
+        << "first transport did not return at EOF";
+
+    // The done-promise is single-use: a second start_stdio on the same
+    // server must refuse immediately and must not throw. The race the
+    // admission re-check closes is not deterministic without sleeps, so
+    // this covers the cheap deterministic case only.
+    auto refused = std::async(std::launch::async,
+                              [this] { srv_->start_stdio(in_pipe_[0], out_pipe_[1]); });
+    EXPECT_EQ(std::future_status::ready, refused.wait_for(std::chrono::seconds(2)));
+    EXPECT_NO_THROW(refused.get());
+    expect_quiet(100);
+}
+
 // ---------------------------------------------------------------------------
 // stop() raised from stdio callbacks: every one of those threads runs server
 // code, so stop() from inside it must defer to its own thread instead of

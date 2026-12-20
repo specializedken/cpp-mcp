@@ -3443,7 +3443,9 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     }
     // The done-promise is single-use, so a server object serves the stdio
     // transport at most once; after a clean EOF return, start() remains the
-    // way to bring the HTTP transport up.
+    // way to bring the HTTP transport up. Fast path only: admission
+    // re-checks stdio_used_ under the lock, which is the authoritative
+    // gate for the single future retrieval.
     if (stdio_used_) {
         LOG_WARNING("start_stdio refused: this server already served stdio");
         return;
@@ -3460,6 +3462,16 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     // that ever retrieves a future from it, however the run exits.
     {
         std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+        // Re-check under the lock: a caller that passed the early check
+        // while a first run was still alive must not be admitted after that
+        // run ended, or it would retrieve a second future from the
+        // single-use promise and throw out of start_stdio. The exchange
+        // stays as the running-transport guard; with the used gate above,
+        // it is the defensive one.
+        if (stdio_used_) {
+            LOG_WARNING("start_stdio refused: this server already served stdio");
+            return;
+        }
         if (stdio_active_.exchange(true)) {
             LOG_WARNING("start_stdio refused: stdio transport already running");
             return;
