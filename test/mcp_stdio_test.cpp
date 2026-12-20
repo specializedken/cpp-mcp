@@ -251,6 +251,10 @@ protected:
     std::string rx_;
     std::unique_ptr<server> srv_;
     std::future<void> run_;
+    // Session-cleanup hook counters for tests that register one.
+    std::mutex cleanup_mutex_;
+    std::atomic<int> cleanup_calls_{0};
+    std::string cleanup_sid_;
 };
 
 // ---------------------------------------------------------------------------
@@ -949,6 +953,92 @@ TEST_F(StdioTest, SendProgressAndLogArriveBeforeResult) {
     EXPECT_EQ(1, result.value("id", 0));
     ASSERT_TRUE(result.contains("result"));
     EXPECT_EQ("done", result["result"]["content"][0].value("text", ""));
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown and admission
+// ---------------------------------------------------------------------------
+
+TEST_F(StdioTest, StopFromAnotherThreadReturnsPromptly) {
+    srv_ = make_server();
+    // Fixture members, not test-body locals: the cleanup hook runs inside
+    // the server's teardown, and the members outlive every point the hook
+    // can still fire from.
+    cleanup_calls_ = 0;
+    cleanup_sid_.clear();
+    srv_->register_session_cleanup(
+        "stdio-test", [this](const std::string& sid) {
+            std::lock_guard<std::mutex> lock(cleanup_mutex_);
+            cleanup_sid_ = sid;
+            ++cleanup_calls_;
+        });
+    run_stdio();
+    wait_stdio_active();
+
+    // The reader is parked in poll(); stop() must wake it and wait for the
+    // teardown, all within a second.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto stopping = std::async(std::launch::async, [this] { srv_->stop(); });
+    const auto ready =
+        stopping.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    EXPECT_TRUE(ready) << "stop() did not finish within 1s";
+    EXPECT_LT(elapsed, std::chrono::seconds(1)) << "stop() took "
+                                                << elapsed.count() << "ms";
+    EXPECT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(1)))
+        << "start_stdio did not return after stop()";
+    {
+        std::lock_guard<std::mutex> lock(cleanup_mutex_);
+        EXPECT_EQ(1, cleanup_calls_);
+        EXPECT_EQ("stdio", cleanup_sid_);
+    }
+    expect_quiet(100);
+}
+
+TEST_F(StdioTest, ClosingInputFdReturns) {
+    srv_ = make_server();
+    run_stdio();
+
+    write_frame(rpc_frame(1, "ping"));
+    close_input();
+
+    // The EOF drain answers the ping before the reader exits, so the
+    // half-close pattern (write, close stdin, read the answers) works.
+    const json ping = read_frame();
+    EXPECT_EQ(1, ping.value("id", 0));
+    EXPECT_TRUE(ping.contains("result"));
+
+    EXPECT_EQ(std::future_status::ready,
+              run_.wait_for(std::chrono::seconds(2)))
+        << "start_stdio did not return after the input closed";
+    // Teardown completed: the session is gone and nothing writes again.
+    EXPECT_TRUE(srv_->get_sessions().empty());
+    expect_quiet(100);
+}
+
+TEST_F(StdioTest, StartRefusedWhileStdioRuns) {
+    srv_ = make_server();
+    run_stdio();
+    wait_stdio_active();
+
+    // start() sees the server already running and refuses to bind HTTP.
+    auto started = std::async(std::launch::async, [this] { return srv_->start(false); });
+    ASSERT_EQ(std::future_status::ready, started.wait_for(std::chrono::seconds(1)));
+    EXPECT_TRUE(started.get());  // "already running", nothing bound
+
+    // A second start_stdio() returns at once instead of starting a second
+    // reader.
+    auto refused = std::async(std::launch::async,
+                              [this] { srv_->start_stdio(in_pipe_[0], out_pipe_[1]); });
+    EXPECT_EQ(std::future_status::ready, refused.wait_for(std::chrono::seconds(1)));
+
+    // The original transport is untouched.
+    write_frame(rpc_frame(1, "ping"));
+    const json ping = read_frame();
+    EXPECT_EQ(1, ping.value("id", 0));
+    EXPECT_TRUE(ping.contains("result"));
 }
 
 } // namespace

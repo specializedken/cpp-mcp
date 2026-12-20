@@ -1162,6 +1162,34 @@ void server::stop_impl() {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
     }
+    // A stdio reader parked in poll would otherwise outlive this shutdown
+    // and touch freed state. Signal it and wait for the transport to be
+    // gone: running handlers finish against the still-live session and
+    // their replies reach the wire, queued-but-unstarted ones drop, the
+    // session closes exactly once, and nothing writes to the stdio fds
+    // after this returns.
+    if (stdio_active_.load()) {
+        stdio_signal_stop();
+        // stdio_done_ is published just after admission. A stop that beats
+        // the publication waits a bounded moment for it to appear — the
+        // transport was admitted, so it will — then waits for the teardown
+        // to finish before anything else shuts down.
+        for (int attempt = 0;; ++attempt) {
+            std::shared_future<void> done;
+            {
+                std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+                done = stdio_done_;
+            }
+            if (done.valid()) {
+                done.wait();
+                break;
+            }
+            if (!stdio_active_.load() || attempt >= 200) {
+                break;  // already gone, or impossibly late: do not hang
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     http_server_->stop();
     stop_maintenance_thread();
 
@@ -3425,10 +3453,30 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         LOG_WARNING("start_stdio refused: this server already served stdio");
         return;
     }
+    // Clear a stale stop request before admission: from here on a stop from
+    // another thread must be seen by the reader (flag or self-pipe byte),
+    // and nothing may clear the flag again.
+    stdio_stop_requested_ = false;
     if (stdio_active_.exchange(true)) {
         LOG_WARNING("start_stdio refused: stdio transport already running");
         return;
     }
+    // The self-pipe is how stop() wakes the reader out of its poll. The
+    // mutex is the one stdio_signal_stop reads the fds under; creating the
+    // pipe under it keeps that read race-free.
+    {
+        std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+        if (pipe(stdio_stop_pipe_) != 0) {
+            stdio_active_ = false;
+            LOG_ERROR("start_stdio: stop pipe failed: ", std::strerror(errno));
+            return;
+        }
+    }
+    // Where the loop ended decides the teardown: EOF drains the pool so
+    // every frame read gets its reply; a stop drops queued work and leaves
+    // now. Starts true: the Windows path exits only at EOF/error, and an
+    // exception before the loop also drains.
+    bool eof = true;
 
     try {
         {
@@ -3443,6 +3491,12 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         }
         started_ = true;
         stdio_out_fd_ = out_fd;
+        {
+            // Publish the done-future under the same mutex stop() reads it
+            // with, so a concurrent stop never sees a half-published future.
+            std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+            stdio_done_ = stdio_done_promise_.get_future().share();
+        }
         // The maintenance thread runs here too, so the stdio session's
         // exemption from expiry is exercised by the same loop that enforces
         // it for every other session.
@@ -3462,19 +3516,27 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
 
 #ifndef _WIN32
         char chunk[4096];
-        bool eof = false;
-        while (!eof) {
-            struct pollfd pfds;
-            pfds.fd = in_fd;
-            pfds.events = POLLIN;
-            pfds.revents = 0;
-            const int rc = ::poll(&pfds, 1, -1);
+        eof = false;
+        while (!eof && !stdio_stop_requested_.load()) {
+            struct pollfd pfds[2];
+            pfds[0].fd = in_fd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = stdio_stop_pipe_[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            // Bounded rounds: the self-pipe byte is the fast path, the flag
+            // check catches a stop() that landed before the pipe existed.
+            const int rc = ::poll(pfds, 2, 100);
             if (rc < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
                 LOG_ERROR("start_stdio: poll failed: ", std::strerror(errno));
                 break;
+            }
+            if (pfds[1].revents != 0) {
+                break;  // stop() rang the bell
             }
             // POLLIN, POLLHUP or POLLERR all resolve to a read: bytes extend
             // the buffer, 0 bytes is the EOF that ends the loop.
@@ -3510,24 +3572,69 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         LOG_ERROR("start_stdio: reader failed with an unknown exception");
     }
 
-    // Teardown, in this order: close admission and let running handlers
-    // finish against a still-live session (their replies reach the wire;
-    // queued-but-unstarted tasks see running_ == false and drop without
-    // answering), then silence the writer, then close the session so its
-    // cleanup hooks run exactly once, then signal stop() that start_stdio
-    // has returned. The descriptors belong to the caller and stay open.
-    {
+    // Teardown, branched on how the loop ended. EOF drains first: every frame
+    // read from stdin gets its reply before the transport goes down, which
+    // the half-close pattern depends on (write, close stdin, read the
+    // answers). Tasks still see running_ == true then, and the reader is the
+    // only dispatcher and it is parked in wait_idle, so the drain is finite.
+    // A stop takes the other branch: close admission so queued-but-unstarted
+    // tasks drop without answering, then let running handlers finish against
+    // the still-live session and their replies reach the wire. Either way the
+    // writer is silenced next, the self-pipe goes away, the session closes so
+    // its cleanup hooks run exactly once, and stop() learns start_stdio has
+    // returned. The descriptors belong to the caller and stay open.
+    if (eof) {
+        thread_pool_.wait_idle();
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
+        }
+        // wait_idle outside mutex_: running handlers need it for their
+        // in-flight bookkeeping, and holding it here would deadlock them.
+        thread_pool_.wait_idle();
     }
-    thread_pool_.wait_idle();
     {
         std::lock_guard<std::mutex> lock(stdio_writer_mutex_);
         stdio_writer_dead_ = true;  // nothing writes to the fd afterwards
     }
+    {
+        std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+        for (int& fd : stdio_stop_pipe_) {
+            if (fd >= 0) {
+#ifndef _WIN32
+                ::close(fd);
+#else
+                _close(fd);
+#endif
+                fd = -1;
+            }
+        }
+    }
     close_session(stdio_session_id_);
+    stdio_done_promise_.set_value();
     stdio_active_ = false;
     LOG_INFO("stdio transport stopped");
+}
+
+void server::stdio_signal_stop() {
+    // The flag first: a stop() that lands before the reader is polling must
+    // still be seen on the reader's next bounded round.
+    stdio_stop_requested_ = true;
+    std::lock_guard<std::mutex> lock(stdio_stop_pipe_mutex_);
+    if (stdio_stop_pipe_[1] < 0) {
+        return;  // torn down already; the flag above carries the request
+    }
+    // One byte is enough; a full pipe would mean a stop without a reader.
+#ifndef _WIN32
+    const ssize_t rc = ::write(stdio_stop_pipe_[1], "s", 1);
+    (void)rc;
+#else
+    const int rc = _write(stdio_stop_pipe_[1], "s", 1);
+    (void)rc;
+#endif
 }
 
 void server::stdio_handle_frame(const std::string& line) {

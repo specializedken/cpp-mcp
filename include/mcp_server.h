@@ -1117,6 +1117,8 @@ private:
     void stdio_handle_frame(const std::string& line);
     void stdio_write_line(const std::string& payload);
     void stdio_write_error(const json& id, error_code code, const std::string& message);
+    // Wakes the stdio reader so start_stdio() returns promptly on stop().
+    void stdio_signal_stop();
     // True when another session may be admitted. The stdio pseudo-session is
     // excluded: it lives as long as the transport and cannot be replaced, so
     // admitting it must not shrink the room left for other sessions. Caller
@@ -1128,9 +1130,20 @@ private:
     std::string stdio_session_id_ = "stdio";
     // True from the admission until the transport has torn down.
     std::atomic<bool> stdio_active_{false};
+    // Set by stop() before it writes to the self-pipe. The reader checks it
+    // each bounded poll round, so a stop that beats the pipe setup still lands.
+    std::atomic<bool> stdio_stop_requested_{false};
     // Set once start_stdio has been admitted: a server object serves the
     // stdio transport at most once.
     bool stdio_used_ = false;
+    // Self-pipe for stop(): one byte written to wake the reader out of its
+    // poll. The mutex guards close/write, which race at teardown.
+    int stdio_stop_pipe_[2] = {-1, -1};
+    std::mutex stdio_stop_pipe_mutex_;
+    // start_stdio() fulfils this promise once it has fully returned, so
+    // stop() can wait for the transport to be gone before closing sessions.
+    std::promise<void> stdio_done_promise_;
+    std::shared_future<void> stdio_done_;
     // Serialises whole-line writes to the output fd. dead latches on the
     // first write error (e.g. EPIPE) or at teardown: nothing writes after.
     std::mutex stdio_writer_mutex_;
