@@ -1,0 +1,69 @@
+/**
+ * @file server_test_access.h
+ * @brief Friend-based access to server internals for tests.
+ *
+ * Defined once, here: every test translation unit that needs it includes
+ * this header. A second definition in another translation unit would be an
+ * ODR violation.
+ */
+
+#ifndef MCP_SERVER_TEST_ACCESS_H
+#define MCP_SERVER_TEST_ACCESS_H
+
+#include <future>
+#include <memory>
+#include <vector>
+
+#include "mcp_server.h"
+
+namespace mcp {
+// Inspect retained ownership without adding a public diagnostic API.
+struct server_test_access {
+    static std::vector<std::shared_future<void>> heartbeat_completions(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        std::vector<std::shared_future<void>> out;
+        for (const auto &entry : srv.sse_threads_)
+            out.push_back(entry.second.finished);
+        return out;
+    }
+    static size_t heartbeat_count(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.sse_threads_.size();
+    }
+    static std::shared_ptr<event_dispatcher> dispatcher(server &srv, const std::string &sid) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.session_dispatchers_.at(sid);
+    }
+    static json process(server &srv, const request &req, const std::string &sid) {
+        return srv.process_request(req, sid);
+    }
+    static size_t log_level_entries(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.session_log_levels_.size();
+    }
+    static bool wait_for_stop_completion(server &srv) {
+        std::unique_lock<std::mutex> lock(srv.stop_mutex_);
+        return srv.stop_cv_.wait_for(lock, std::chrono::seconds(3),
+                                     [&] { return !srv.stop_in_progress_; });
+    }
+
+    // Stdio transport internals.
+    static bool capacity_available(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.session_capacity_available();
+    }
+    static void insert_test_dispatcher(server &srv, const std::string &sid) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        srv.session_dispatchers_[sid] = std::make_shared<event_dispatcher>();
+    }
+    static bool stdio_active(server &srv) {
+        return srv.stdio_active_.load();
+    }
+    static size_t dispatcher_count(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.session_dispatchers_.size();
+    }
+};
+} // namespace mcp
+
+#endif // MCP_SERVER_TEST_ACCESS_H

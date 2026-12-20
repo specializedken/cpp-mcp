@@ -210,6 +210,28 @@ The server binds each session to the credentials that created it: later requests
 
 Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
 
+### Stdio transport
+
+For hosts that launch the server as a subprocess — the common MCP pattern — the server can speak newline-delimited JSON-RPC over stdin/stdout instead of HTTP:
+
+```cpp
+mcp::server srv(conf);  // host and port are ignored in this mode
+// ... register tools and prompts ...
+srv.start_stdio();  // blocks until stdin closes or stop() is called
+```
+
+`start_stdio()` reads newline-delimited JSON-RPC from stdin and writes replies to stdout. It returns when the input closes (EOF): every frame read so far is then processed and its reply written, so the half-close pattern (write, close stdin, read the answers) works. When `stop()` is called from another thread it returns promptly instead: queued-but-unstarted requests are dropped without answering, while running handlers finish and their replies still reach the wire. A `start_stdio(in_fd, out_fd)` overload runs the same transport over explicit descriptors; the caller keeps ownership of both. See `examples/stdio_server_example.cpp`.
+
+- **stdout is the protocol pipe.** Only MCP messages are ever written there. The logger writes to stderr; keep all logging there, because anything else on stdout corrupts the pipe and crashes the client.
+- **SIGPIPE is the host's responsibility.** Ignore it or handle `EPIPE`; the library never installs signal handlers. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
+- **Validation matches the HTTP transports exactly** (the same `parse_jsonrpc_message` path): a malformed envelope gets the same JSON-RPC error HTTP would give — typically `-32600`, with its safe id preserved (null when the id itself is invalid; invalid `params` gives `-32602`) — broken JSON gets `-32700` with a null id, and the reader recovers and keeps serving. Notifications draw no response; client responses (a `result`/`error` without a `method`) are accepted and ignored.
+- **Requests are dispatched to the thread pool**, and replies go out as they become ready, not necessarily in request order. When the queue is full, the request is answered immediately with `-32603 "Server busy"` (the HTTP path answers `503 {"error":"Server busy"}` — a status stdio cannot express). Notifications are processed inline on the reading thread, so a slow notification handler delays reading, exactly as it delays the next request on an HTTP connection.
+- **Frame limits apply:** a line longer than `max_request_body_size` is discarded whole and answered with `-32600 "Payload too large"` (null id), keeping the next frame aligned; a frame nested deeper than `max_json_depth` is refused before parsing.
+- **The stdio session has the fixed id `"stdio"`** (also its remote address in `get_sessions()`). It never expires with `session_timeout` and does not count against `max_sessions`, because it lives as long as the transport and cannot be replaced.
+- **One transport per server.** `start()` refuses while stdio runs and `start_stdio()` refuses while HTTP runs, while a shutdown is in progress, or after a completed stdio run.
+- **Server-to-client requests are not supported** on stdio (there is no way to await an answer over the same pipe); progress and log notifications work and reach the client before the tool result that sent them.
+- **Windows:** the read is blocking, so `stop()` takes effect when stdin closes.
+
 ### Behaviour changes
 
 The secure defaults described below differ from earlier versions. If you upgrade an existing deployment, check these:

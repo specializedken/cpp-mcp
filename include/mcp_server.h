@@ -558,7 +558,39 @@ public:
      * finished, including a shutdown another call already started.
      */
     void stop();
-    
+
+    /**
+     * @brief Run the stdio transport: newline-delimited JSON-RPC on standard
+     *        input and output.
+     *
+     * Blocks until the input closes (EOF) or stop() is called from another
+     * thread, then returns once the session is closed and nothing will write
+     * to the output again. Only MCP messages are written to the output; the
+     * logger writes to stderr, so the stream stays clean. The descriptors
+     * are owned by the caller and never closed here.
+     *
+     * Refused (logged, returns at once) while the HTTP transport runs or a
+     * shutdown is in progress; start() likewise refuses while this runs.
+     * start_stdio() may run at most once per server: a server object serves
+     * one transport lifetime.
+     *
+     * Hosts must ignore SIGPIPE or handle EPIPE: writing to a closed pipe
+     * would otherwise terminate the process, and the library does not
+     * install a signal handler. On Windows the read is blocking, so stop()
+     * takes effect when stdin closes.
+     */
+    void start_stdio();
+
+    /**
+     * @brief stdio transport over explicit file descriptors (testing seam).
+     * @param in_fd  Descriptor to read newline-delimited JSON-RPC from.
+     * @param out_fd Descriptor to write newline-delimited JSON-RPC to.
+     *
+     * Same semantics as start_stdio(); the caller keeps ownership of both
+     * descriptors and must close them.
+     */
+    void start_stdio(int in_fd, int out_fd);
+
     /**
      * @brief Check if the server is running
      * @return True if the server is running
@@ -1079,6 +1111,46 @@ private:
     std::condition_variable maintenance_cond_;
     std::unique_ptr<std::thread> maintenance_thread_;
     bool maintenance_thread_run_ = false;
+
+    // Stdio transport (newline-delimited JSON-RPC)
+    void start_stdio_impl(int in_fd, int out_fd);
+    void stdio_handle_frame(const std::string& line);
+    void stdio_write_line(const std::string& payload);
+    void stdio_write_error(const json& id, error_code code, const std::string& message);
+    // Wakes the stdio reader so start_stdio() returns promptly on stop().
+    void stdio_signal_stop();
+    // True when another session may be admitted. The stdio pseudo-session is
+    // excluded: it lives as long as the transport and cannot be replaced, so
+    // admitting it must not shrink the room left for other sessions. Caller
+    // must hold mutex_.
+    bool session_capacity_available() const;
+
+    // Fixed id of the stdio pseudo-session; also doubles as its remote
+    // address in get_sessions().
+    std::string stdio_session_id_ = "stdio";
+    // True from the admission until the transport has torn down.
+    std::atomic<bool> stdio_active_{false};
+    // Set by stop() before it writes to the self-pipe. The reader checks it
+    // each bounded poll round, so a stop that beats the pipe setup still lands.
+    std::atomic<bool> stdio_stop_requested_{false};
+    // Set once start_stdio has been admitted: a server object serves the
+    // stdio transport at most once. Atomic so the early fast-path check in
+    // start_stdio_impl is a defined read; admission re-checks it under
+    // stdio_stop_pipe_mutex_ before retrieving the single-use future.
+    std::atomic<bool> stdio_used_{false};
+    // Self-pipe for stop(): one byte written to wake the reader out of its
+    // poll. The mutex guards close/write, which race at teardown.
+    int stdio_stop_pipe_[2] = {-1, -1};
+    std::mutex stdio_stop_pipe_mutex_;
+    // start_stdio() fulfils this promise once it has fully returned, so
+    // stop() can wait for the transport to be gone before closing sessions.
+    std::promise<void> stdio_done_promise_;
+    std::shared_future<void> stdio_done_;
+    // Serialises whole-line writes to the output fd. dead latches on the
+    // first write error (e.g. EPIPE) or at teardown: nothing writes after.
+    std::mutex stdio_writer_mutex_;
+    int stdio_out_fd_ = -1;
+    bool stdio_writer_dead_ = false;
 
     // Session cleanup handler
     std::map<std::string, session_cleanup_handler> session_cleanup_handler_;
