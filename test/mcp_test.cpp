@@ -2275,6 +2275,48 @@ TEST_F(ServerTest, DeeplyNestedLegacyMessageIsRefused) {
     EXPECT_NE(res->body.find("nested deeper than"), std::string::npos) << res->body;
 }
 
+// The legacy endpoint must classify a body the same way /mcp does: anything
+// that is not a JSON object is an invalid request (400, -32600, null id),
+// and the parse failures are proper -32700 errors instead of plain
+// {"error":...} bodies. Before this, an array, string or number body threw
+// out of the ping check and answered 500.
+TEST_F(ServerTest, LegacyMessageBodyClassification) {
+    const std::vector<std::string> non_object_bodies = {"[]", "\"x\"", "42", "null"};
+    for (const auto& body : non_object_bodies) {
+        auto res = mcp_post_text(*cli_, "/message?session_id=missing", body);
+        ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+        EXPECT_EQ(res["_status"], 400) << body;
+        EXPECT_EQ(res["_body"]["jsonrpc"], "2.0") << body;
+        ASSERT_TRUE(res["_body"]["error"].is_object())
+            << body << ": expected a JSON-RPC error object";
+        EXPECT_EQ(res["_body"]["error"]["code"],
+                  static_cast<int>(error_code::invalid_request)) << body;
+        EXPECT_TRUE(res["_body"]["id"].is_null()) << body;
+    }
+
+    // Broken JSON is a parse error, not a plain error body.
+    auto bad = mcp_post_text(*cli_, "/message?session_id=missing", "{");
+    ASSERT_FALSE(bad.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(bad["_status"], 400);
+    ASSERT_TRUE(bad["_body"]["error"].is_object()) << "expected a JSON-RPC error object";
+    EXPECT_EQ(bad["_body"]["error"]["code"], static_cast<int>(error_code::parse_error));
+    EXPECT_TRUE(bad["_body"]["id"].is_null());
+
+    // Too-deep nesting keeps its message and gains the parse error shape.
+    auto deep = mcp_post_text(*cli_, "/message?session_id=missing", nested_array(3000));
+    ASSERT_FALSE(deep.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(deep["_status"], 400);
+    ASSERT_TRUE(deep["_body"]["error"].is_object()) << "expected a JSON-RPC error object";
+    EXPECT_EQ(deep["_body"]["error"]["code"], static_cast<int>(error_code::parse_error));
+    EXPECT_NE(deep["_body"]["error"]["message"].get<std::string>().find("nested deeper than"),
+              std::string::npos);
+    EXPECT_TRUE(deep["_body"]["id"].is_null());
+
+    // The server still answers the next request.
+    auto [sid, init] = mcp_initialize(*cli_);
+    EXPECT_FALSE(sid.empty()) << "the server is still alive";
+}
+
 TEST_F(ServerTest, NestingWithinTheLimitIsAccepted) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"},

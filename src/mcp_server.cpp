@@ -1943,11 +1943,12 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         }
     }
     
-    // Parse request
+    // Parse request. The parse failures answer as JSON-RPC errors with a
+    // null id, the same shape /mcp gives, instead of a bare {"error":...}
+    // body clients cannot parse as JSON-RPC.
     const auto too_deep = nesting_error(req.body);
     if (!too_deep.empty()) {
-        res.status = 400;
-        res.set_content(json{{"error", too_deep}}.dump(), "application/json");
+        set_jsonrpc_error(res, 400, nullptr, error_code::parse_error, too_deep);
         return;
     }
     json req_json;
@@ -1955,8 +1956,17 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         req_json = json::parse(req.body);
     } catch (const json::exception& e) {
         LOG_ERROR("Failed to parse JSON request: ", log_safe(e.what()));
-        res.status = 400;
-        res.set_content("{\"error\":\"Invalid JSON\"}", "application/json");
+        set_jsonrpc_error(res, 400, nullptr, error_code::parse_error, "Invalid JSON");
+        return;
+    }
+
+    // A body that is not an object cannot be a JSON-RPC message at all.
+    // Refuse it here, before any session logic touches it: below, the ping
+    // check indexes into the parsed body, which throws for arrays, strings
+    // and numbers (answering 500) and silently reads null as an object.
+    if (!req_json.is_object()) {
+        set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request,
+                          "JSON-RPC message must be an object");
         return;
     }
     
