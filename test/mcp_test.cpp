@@ -12,6 +12,8 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <stdexcept>
+#include <vector>
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -2394,6 +2396,120 @@ TEST_F(ServerTest, ResourceTemplateList) {
     auto templates = res["_body"]["result"]["resourceTemplates"];
     ASSERT_GE(templates.size(), 1);
     EXPECT_EQ(templates[0]["uriTemplate"], "test://items/{id}");
+}
+
+// Assert that a resources/read on the given URI comes back as the plain
+// "Resource not found" error: the template must not match at all.
+static void expect_resource_read_refused(httplib::Client& cli, const std::string& sid,
+                                         const std::string& uri, int id) {
+    json req = {{"jsonrpc", "2.0"}, {"id", id}, {"method", "resources/read"},
+                {"params", {{"uri", uri}}}};
+    auto res = mcp_post(cli, "/mcp", req, sid);
+    ASSERT_TRUE(res["_body"].contains("error")) << uri << " should not match the template";
+    EXPECT_EQ(res["_body"]["error"]["code"],
+              static_cast<int>(error_code::invalid_params)) << uri;
+    const std::string msg = res["_body"]["error"]["message"].get<std::string>();
+    EXPECT_NE(msg.find("Resource not found"), std::string::npos) << uri << ": " << msg;
+}
+
+// The handler must receive captures percent-decoded: "a%2Fb" is the slash
+// the client meant, and "%41" is "A". The encoding is transparent here.
+TEST_F(ServerTest, ResourceTemplateCapturesArePercentDecoded) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 80}, {"method", "resources/read"},
+                {"params", {{"uri", "test://items/a%2Fb"}}}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    auto contents = res["_body"]["result"]["contents"];
+    ASSERT_FALSE(contents.empty());
+    EXPECT_EQ(contents[0]["text"], "{\"id\":\"a/b\"}");
+
+    json req2 = {{"jsonrpc", "2.0"}, {"id", 81}, {"method", "resources/read"},
+                 {"params", {{"uri", "test://items/%41%42"}}}};
+    auto res2 = mcp_post(*cli_, "/mcp", req2, sid);
+    auto contents2 = res2["_body"]["result"]["contents"];
+    ASSERT_FALSE(contents2.empty());
+    EXPECT_EQ(contents2[0]["text"], "{\"id\":\"AB\"}");
+}
+
+// A decoded capture containing dot segments could walk a handler out of the
+// template's own subtree, so the URI must not match at all. The answer stays
+// the plain "Resource not found" the unmatched path already gives.
+TEST_F(ServerTest, ResourceTemplateCapturesWithDotSegmentsRefused) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::vector<std::string> uris = {
+        "test://items/..",         // capture is exactly a dot segment
+        "test://items/../x",       // starts with ../
+        "test://items/x/..",       // ends with /..
+        "test://items/x/../y",     // contains /../
+        "test://items/%2e%2e",     // .. spelled in percent encoding
+        "test://items/%2E%2E%2Fx", // ../x spelled in mixed-case encoding
+        "test://items/x%5C..%5Cy", // middle .. with backslash separators
+        "test://items/x%2F..%5Cy", // middle .. with mixed separators
+    };
+    int id = 90;
+    for (const auto& uri : uris) {
+        expect_resource_read_refused(*cli_, sid, uri, id++);
+    }
+}
+
+// Control characters in a decoded capture are refused the same way: a
+// handler must never receive bytes it cannot log or display safely. The
+// backslash forms arrive percent-encoded so the request target stays plain.
+TEST_F(ServerTest, ResourceTemplateCapturesWithControlCharsRefused) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::vector<std::string> uris = {
+        "test://items/%00",     // NUL
+        "test://items/a%0Ab",   // newline inside the capture
+        "test://items/a%7Fb",   // DEL
+        "test://items/..%5Cx",  // decodes to ..\x: leading backslash form
+        "test://items/x%5C..",  // decodes to x\..: trailing backslash form
+    };
+    int id = 96;
+    for (const auto& uri : uris) {
+        expect_resource_read_refused(*cli_, sid, uri, id++);
+    }
+}
+
+// A percent escape that is not two hex digits is malformed input, not a
+// capture: the URI must not match instead of matching with the raw text.
+TEST_F(ServerTest, ResourceTemplateMalformedEscapesRefused) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::vector<std::string> uris = {
+        "test://items/a%zzb",  // not hex digits
+        "test://items/%4",     // truncated escape
+        "test://items/%",      // lone percent sign
+        "test://items/%2",     // truncated escape
+    };
+    int id = 101;
+    for (const auto& uri : uris) {
+        expect_resource_read_refused(*cli_, sid, uri, id++);
+    }
+}
+
+// Registration is the first line of defense: a template whose variables run
+// together, that never closes, or that names nothing cannot be told apart on
+// a URI, so it is refused before it can shadow requests.
+TEST(ResourceTemplateRegistration, RejectsMalformedTemplates) {
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = next_port();
+    conf.name = "TemplateRegistration";
+    conf.version = "1.0.0";
+    server srv(conf);
+
+    const auto ok_handler =
+        [](const std::string&, const std::map<std::string, std::string>&,
+           const std::string&) { return json::object(); };
+
+    for (const std::string& tmpl : {"{a}{b}", "{a", "{}"}) {
+        EXPECT_THROW(srv.register_resource_template(tmpl, "n", "text/plain", "d",
+                                                    ok_handler),
+                     std::invalid_argument)
+            << "template should be refused: " << tmpl;
+    }
+    // A well-formed multi-variable template still registers.
+    EXPECT_NO_THROW(srv.register_resource_template("{a}x{b}", "n", "text/plain", "d",
+                                                   ok_handler));
 }
 
 // ===========================================================================

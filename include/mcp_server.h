@@ -608,10 +608,15 @@ public:
     /**
      * @brief Register a resource template (2025-03-26 spec)
      * @param uri_template RFC 6570 URI template (e.g. "myapp://items/{id}")
+     *        Captures are percent-decoded before they reach the handler; a
+     *        URI does not match when a capture is a malformed escape or
+     *        decodes to control characters or '..' path segments.
      * @param name Human-readable name
      * @param mime_type MIME type of the resource
      * @param description Description of the template
      * @param handler Function called with (uri, uriParams, session_id) to produce content
+     * @throws std::invalid_argument if the template has two variables in a
+     *         row, an unclosed '{', or an empty variable name
      */
     using resource_template_handler = std::function<json(
         const std::string& uri,

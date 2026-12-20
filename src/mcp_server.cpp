@@ -15,6 +15,8 @@
 #include <iomanip>
 #include <random>
 #include <regex>
+#include <stdexcept>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace {
@@ -1134,8 +1136,107 @@ void server::register_notification(const std::string& method, notification_handl
     notification_handlers_[method] = handler;
 }
 
+// Hex digit value for a percent escape; -1 when the character is not hex.
+static int uri_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Percent-decode a URI capture into out. A '%' that does not start two hex
+// digits is a malformed escape and returns false, so the caller can refuse
+// the whole match rather than guess. '+' is left alone: this is a URI, not a
+// form body, where '+' would mean a space.
+static bool percent_decode_capture(const std::string& in, std::string& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '%') {
+            out.push_back(in[i]);
+            continue;
+        }
+        if (i + 2 >= in.size()) return false;  // truncated escape at the end
+        const int hi = uri_hex_digit(in[i + 1]);
+        const int lo = uri_hex_digit(in[i + 2]);
+        if (hi < 0 || lo < 0) return false;    // not hex digits
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+    }
+    return true;
+}
+
+// True when a decoded capture is safe to hand to a handler. Control
+// characters (NUL included) are refused outright, and so is any '..' path
+// segment, which a handler mapping captures to files would otherwise turn
+// into path traversal. Both '/' and '\' count as segment separators, so the
+// backslash spellings are refused too.
+static bool capture_is_safe(const std::string& decoded) {
+    for (unsigned char c : decoded) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    // The whole capture is a dot segment.
+    if (decoded == "..") return false;
+    // A leading dot segment.
+    if (decoded.find("../") == 0 || decoded.find("..\\") == 0) return false;
+    // A trailing dot segment.
+    if (decoded.size() >= 3) {
+        const std::string tail = decoded.substr(decoded.size() - 3);
+        if (tail == "/.." || tail == "\\..") return false;
+    }
+    // A middle dot segment, in any of the four separator combinations.
+    static const std::string middles[] = {"/../", "\\..\\", "/..\\", "\\../"};
+    for (const std::string& needle : middles) {
+        if (decoded.find(needle) != std::string::npos) return false;
+    }
+    return true;
+}
+
+// Returns "" when the URI template is acceptable, otherwise a message saying
+// why it is not. Registration refuses the templates the matcher cannot parse
+// unambiguously: two variables in a row, an unclosed '{', or an empty
+// variable name.
+static std::string uri_template_error(const std::string& tmpl) {
+    bool in_var = false;
+    bool just_closed_var = false;
+    size_t var_start = 0;
+    for (size_t i = 0; i < tmpl.size(); ++i) {
+        if (tmpl[i] == '{') {
+            if (in_var) {
+                return "URI template has an unclosed '{': " + tmpl;
+            }
+            if (just_closed_var) {
+                return "URI template has two variables in a row: " + tmpl;
+            }
+            in_var = true;
+            var_start = i + 1;
+            just_closed_var = false;
+        } else if (tmpl[i] == '}') {
+            if (!in_var) {
+                // A '}' outside a variable is a literal the matcher accepts.
+                just_closed_var = false;
+                continue;
+            }
+            if (i == var_start) {
+                return "URI template has an empty variable name: " + tmpl;
+            }
+            in_var = false;
+            just_closed_var = true;
+        } else {
+            // A literal character between variables.
+            just_closed_var = false;
+        }
+    }
+    if (in_var) {
+        return "URI template has an unclosed '{': " + tmpl;
+    }
+    return "";
+}
+
 // Simple URI template matching: extracts {param} segments from a template.
 // e.g. "myapp://items/{id}" matches "myapp://items/abc" with params["id"]="abc"
+// Captures are percent-decoded; a malformed escape or a capture that is not
+// safe (control characters, '..' segments) makes the template not match.
 static bool match_uri_template(const std::string& tmpl,
                                const std::string& uri,
                                std::map<std::string, std::string>& params)
@@ -1156,7 +1257,14 @@ static bool match_uri_template(const std::string& tmpl,
             } else {
                 val_end = uri.size();
             }
-            params[key] = uri.substr(ui, val_end - ui);
+            // Decode the raw capture, then refuse the match if the escape is
+            // malformed or the decoded value is not safe to hand on.
+            std::string decoded;
+            if (!percent_decode_capture(uri.substr(ui, val_end - ui), decoded) ||
+                !capture_is_safe(decoded)) {
+                return false;
+            }
+            params[key] = std::move(decoded);
             ui = val_end;
         } else {
             if (tmpl[ti] != uri[ui]) return false;
@@ -1309,6 +1417,14 @@ void server::register_resource_template(
     const std::string& description,
     resource_template_handler handler)
 {
+    // Refuse a template the matcher cannot parse unambiguously before it is
+    // stored: a template that can never match (or match oddly) is a mistake
+    // worth reporting at registration, not a silent dead entry.
+    const std::string template_error = uri_template_error(uri_template);
+    if (!template_error.empty()) {
+        throw std::invalid_argument(template_error);
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->resource_templates.push_back(
