@@ -159,7 +159,7 @@ Static files served by `set_mount_point` pass through this gate, but they do not
 
 ### Public HTTP Deployment
 
-For browser or internet-reachable deployments, put the server behind HTTPS and configure a bearer-token validator. The library enforces `Authorization: Bearer <token>` on all HTTP transport requests when an auth handler is present; token issuance, refresh, scopes, and revocation remain application responsibilities.
+For browser or internet-reachable deployments, put the server behind HTTPS and configure a bearer-token validator. The library enforces `Authorization: Bearer <token>` on all HTTP transport requests when an auth handler is present, and binds each session to the credentials that created it (see [Behaviour changes](#behaviour-changes)); token issuance, refresh, scopes, and revocation remain application responsibilities.
 
 ```cpp
 mcp::server::configuration conf;
@@ -191,14 +191,11 @@ srv.set_detailed_auth_handler(
         if (!principal->has_scope("files:read")) {
             return mcp::auth_result::insufficient_scope("files:read");
         }
-        if (!authorize_session_principal(session_id, principal->subject)) {
-            return mcp::auth_result::reject();
-        }
-        return mcp::auth_result::allow();
+        return mcp::auth_result::allow(principal->subject);
     });
 ```
 
-Bind sessions to a stable principal in the handler rather than to the literal access-token string; this allows short-lived access tokens to rotate without forcing a new MCP session.
+The server binds each session to the credentials that created it: later requests for that session must present matching credentials, and requests with other credentials are answered exactly like requests for unknown sessions. Returning `auth_result::allow(principal)` binds the session to a stable principal, so short-lived access tokens can rotate without forcing a new MCP session. Allowing without a principal (or using the simple boolean handler from `set_auth_handler()`) binds the session to the literal token string instead, so a refreshed token no longer matches the session it replaced.
 
 `allowed_origins` and `allowed_hosts` are DNS-rebinding protection: they keep a malicious web page from driving your server through the victim's browser. On a public bind, set both to the exact origins and hostnames your deployment serves (see [Origin and Host rules](#origin-and-host-rules)); an empty `allowed_hosts` on a non-loopback bind means no Host check at all.
 
@@ -215,6 +212,7 @@ The secure defaults described below differ from earlier versions. If you upgrade
 - **`allowed_hosts` is new.** On a loopback bind it accepts only loopback Host names by default; on any other bind it is not checked. Set it explicitly for public deployments, or restore the old behaviour with `allowed_hosts = {"*"}`.
 - **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
 - **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
+- **Sessions are bound to the credentials that created them.** With an auth handler configured, a request that names a session must present matching credentials; requests with other credentials are answered exactly like requests for unknown sessions (404, or an accepted 202 for legacy pings). The simple boolean handler from `set_auth_handler()` binds the literal token string, so a refreshed token no longer authorizes the session it replaced; use `set_detailed_auth_handler()` and return `auth_result::allow(principal)` to bind sessions to a stable principal instead.
 
 ### Registering Tools
 
