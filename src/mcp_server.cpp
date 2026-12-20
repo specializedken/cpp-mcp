@@ -1498,8 +1498,20 @@ void server::register_session_cleanup(const std::string& key, session_cleanup_ha
 }
 
 void server::register_session_open(const std::string& key, session_open_handler handler) {
+    // Adapt to the principal-aware form so one map can hold both kinds; the
+    // one-argument form simply ignores the principal.
+    session_open_principal_handler adapted =
+        [handler](const std::string& session_id, const std::string& /*principal*/) {
+            if (handler) handler(session_id);
+        };
     std::lock_guard<std::mutex> lock(mutex_);
-    session_open_handler_[key] = handler;
+    session_open_handler_[key] = std::move(adapted);
+}
+
+void server::register_session_open(const std::string& key,
+                                   session_open_principal_handler handler) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    session_open_handler_[key] = std::move(handler);
 }
 
 std::vector<tool> server::get_tools() const {
@@ -2714,6 +2726,7 @@ json server::handle_initialize(const request& req,
         {"version", reg->version}
     };
 
+    std::string principal;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // A concurrent stop/delete can remove the reservation during validation.
@@ -2723,6 +2736,14 @@ json server::handle_initialize(const request& req,
         }
         session_protocol_versions_[session_id] = negotiated_version;
 
+        // The binding was stored when the session was created; the principal
+        // it carries (empty for raw-token or no-auth bindings) is part of the
+        // session's identity from now on.
+        auto binding_it = session_bindings_.find(session_id);
+        if (binding_it != session_bindings_.end()) {
+            principal = binding_it->second.principal;
+        }
+
         // clientInfo arrives once, here. Keeping it is what lets an operator
         // tell their own tooling apart from a client they did not start.
         auto& info = session_clients_[session_id];
@@ -2731,6 +2752,7 @@ json server::handle_initialize(const request& req,
         info.client_version = client_version;
         info.remote_addr = remote_addr;
         info.protocol_version = negotiated_version;
+        info.principal = principal;
         info.connected_at_unix = unix_now();
         info.last_seen_unix = info.connected_at_unix;
     }
@@ -2740,14 +2762,14 @@ json server::handle_initialize(const request& req,
     // under the lock and invoked outside it: a handler is host code and may do
     // arbitrary work, including calling back into this server.
     {
-        std::map<std::string, session_open_handler> open_handlers_copy;
+        std::map<std::string, session_open_principal_handler> open_handlers_copy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             open_handlers_copy = session_open_handler_;
         }
         for (const auto& entry : open_handlers_copy) {
             if (entry.second) {
-                entry.second(session_id);
+                entry.second(session_id, principal);
             }
         }
     }

@@ -1527,6 +1527,56 @@ TEST(SessionPrincipal, NoAuthConfiguredDoesNotBind) {
     EXPECT_EQ(res.value("_status", 0), 200);
 }
 
+TEST(SessionPrincipal, SessionInfoCarriesPrincipal) {
+    PrincipalProbeServer s;
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    std::string principal = "<unset>";
+    for (const auto& info : s.srv->get_sessions()) {
+        if (info.session_id == sid) principal = info.principal;
+    }
+    EXPECT_EQ(principal, "alice");
+
+    // The simple handler reports no principal: the binding is the raw token,
+    // and session_info reflects that.
+    PrincipalProbeServer simple(0, true, probe_auth::simple);
+    auto [sid2, _init2] = mcp_initialize(*simple.cli, "/mcp", bearer("good"));
+    ASSERT_FALSE(sid2.empty());
+
+    std::string simple_principal = "<unset>";
+    for (const auto& info : simple.srv->get_sessions()) {
+        if (info.session_id == sid2) simple_principal = info.principal;
+    }
+    EXPECT_EQ(simple_principal, "");
+}
+
+TEST(SessionPrincipal, OpenHookReceivesPrincipal) {
+    PrincipalProbeServer s;
+    std::mutex hook_mutex;
+    std::string one_arg_sid;
+    std::string two_arg_sid;
+    std::string two_arg_principal;
+    s.srv->register_session_open("one-arg", [&](const std::string& session_id) {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        one_arg_sid = session_id;
+    });
+    s.srv->register_session_open("two-arg",
+                                 [&](const std::string& session_id,
+                                     const std::string& principal) {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        two_arg_sid = session_id;
+        two_arg_principal = principal;
+    });
+
+    auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    ASSERT_FALSE(sid.empty());
+
+    EXPECT_EQ(one_arg_sid, sid);
+    EXPECT_EQ(two_arg_sid, sid);
+    EXPECT_EQ(two_arg_principal, "alice");
+}
+
 TEST(SessionPrincipal, RejectedRequestsLeaveSessionStateUntouched) {
     PrincipalProbeServer s;
     auto [sid, _init] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
@@ -1554,6 +1604,7 @@ TEST(SessionPrincipal, RejectedRequestsLeaveSessionStateUntouched) {
     EXPECT_EQ(before[0].last_seen_unix, after[0].last_seen_unix)
         << "a rejected request must not count as activity";
     EXPECT_EQ(before[0].tool_call_count, after[0].tool_call_count);
+    EXPECT_EQ(before[0].principal, after[0].principal);
 }
 
 TEST(SessionPrincipal, LegacyMessageOnForeignSessionIsNotFound) {

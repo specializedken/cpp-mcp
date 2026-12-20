@@ -95,6 +95,13 @@ using session_cleanup_handler = std::function<void(const std::string&)>;
 // exactly which clients are attached without polling get_sessions().
 using session_open_handler = std::function<void(const std::string&)>;
 
+// The principal-aware counterpart of session_open_handler: besides the
+// session id it receives the principal the session is bound to, as reported
+// by the detailed auth handler. Empty when the session is bound to a raw
+// token or when no auth handler is configured.
+using session_open_principal_handler =
+    std::function<void(const std::string&, const std::string&)>;
+
 /**
  * @brief What is known about one connected client.
  *
@@ -108,6 +115,10 @@ struct session_info {
     std::string client_version;
     std::string remote_addr;
     std::string protocol_version;
+    // The principal the session is bound to, as reported by the detailed
+    // auth handler; empty when the session is bound to a raw token or when
+    // no auth handler is configured.
+    std::string principal;
     int64_t connected_at_unix = 0;
     int64_t last_seen_unix = 0;
     uint64_t tool_call_count = 0;
@@ -649,6 +660,20 @@ public:
     void register_session_open(const std::string& key, session_open_handler handler);
 
     /**
+     * @brief Register a session open handler that also sees the principal
+     * @param key Identifies the registrant, so re-registering replaces rather
+     *            than accumulates -- whatever handler kind the key held
+     *            before is replaced.
+     * @param handler Called with the session id and the principal the session
+     *                is bound to (empty when bound to a raw token or when no
+     *                auth handler is configured), once initialize has
+     *                recorded the client's identity. Invoked outside the
+     *                server lock.
+     */
+    void register_session_open(const std::string& key,
+                               session_open_principal_handler handler);
+
+    /**
      * @brief Get the list of available tools
      * @return JSON array of available tools
      */
@@ -1049,7 +1074,10 @@ private:
 
     // Session cleanup handler
     std::map<std::string, session_cleanup_handler> session_cleanup_handler_;
-    std::map<std::string, session_open_handler> session_open_handler_;
+    // One map holds both handler kinds: the one-argument form is adapted to
+    // the principal-aware signature at registration, so re-registering a key
+    // replaces the previous handler whichever kind it was.
+    std::map<std::string, session_open_principal_handler> session_open_handler_;
 
     // Close session
     void close_session(const std::string& session_id);
