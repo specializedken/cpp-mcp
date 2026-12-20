@@ -58,9 +58,20 @@ struct auth_result {
     auth_status status{auth_status::unauthorized};
     std::string error;
     std::string scope;
+    // The identity the token stands for. A detailed handler that authorizes a
+    // token and reports a non-empty principal has the session bound to that
+    // principal: later requests keep the session as long as they authenticate
+    // to the same principal, even when the token string itself changed (a
+    // refreshed access token, for example). An empty principal falls back to
+    // binding the raw token.
+    std::string principal;
 
     static auth_result allow() {
         return {auth_status::authorized, "", ""};
+    }
+
+    static auth_result allow(std::string principal) {
+        return {auth_status::authorized, "", "", std::move(principal)};
     }
 
     static auth_result reject(std::string error = "invalid_token") {
@@ -650,8 +661,12 @@ public:
      * @note The handler should return true if the token is valid for the
      *       optional session ID, otherwise false. If a handler is configured,
      *       all HTTP transport requests require Authorization: Bearer <token>.
-     *       Session-to-principal binding belongs in this callback so refreshed
-     *       access tokens can remain valid for an existing session.
+     *       The server binds each session to the credentials that created it.
+     *       With this handler the binding is the literal token, so a refreshed
+     *       access token no longer reaches an existing session; use
+     *       set_detailed_auth_handler and report a stable principal through
+     *       auth_result::principal to keep sessions alive across token
+     *       refreshes.
      */
     void set_auth_handler(auth_handler handler);
 
@@ -868,6 +883,17 @@ private:
     // each request. Erased with the rest of the session state on cleanup.
     std::map<std::string, session_info> session_clients_;
 
+    // Per-session binding to the credentials that created it. key is the
+    // opaque string authorize_request derived from the bearer token (empty
+    // when no auth handler was configured at creation, which makes the
+    // session reachable by anyone); principal is the identity the detailed
+    // handler reported, kept for the session-open hooks.
+    struct session_binding {
+        std::string key;
+        std::string principal;
+    };
+    std::map<std::string, session_binding> session_bindings_;
+
     // Origin allowlist (empty = loopback-only Origins on a loopback bind)
     std::vector<std::string> allowed_origins_;
 
@@ -939,11 +965,25 @@ private:
                           httplib::Response& res,
                           const std::string& methods) const;
 
-    // Authorize a request if an auth handler is configured.
-    auth_result authorize_request(const httplib::Request& req,
-                                  const std::string& session_id) const;
+    // The outcome of authorize_request: the auth decision plus the opaque
+    // binding key the session will be bound to (empty when no auth handler is
+    // configured, or when the request was rejected).
+    struct authorization {
+        auth_result result;
+        std::string binding_key;
+    };
+
+    // Authorize a request if an auth handler is configured, and derive the
+    // binding key for the session it belongs to.
+    authorization authorize_request(const httplib::Request& req,
+                                    const std::string& session_id) const;
     void reject_authorization(httplib::Response& res,
                               const auth_result& result) const;
+
+    // True when the session has no binding of its own, or its binding matches
+    // the presented key. Caller must hold mutex_.
+    bool session_binding_matches(const std::string& session_id,
+                                 const std::string& binding_key) const;
 
     // Parse a single JSON-RPC message from JSON
     request parse_jsonrpc_message(const json& j) const;

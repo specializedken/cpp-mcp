@@ -73,6 +73,22 @@ bool iequals(const std::string& a, const std::string& b) {
            });
 }
 
+// Compares two strings without leaking where they diverge through timing.
+// Every byte is folded into the accumulator even after a mismatch, so the
+// run time depends only on the lengths, not on the first differing byte.
+// Binding keys are derived from bearer tokens, and a host must not be able
+// to probe a session's binding byte by byte.
+bool constant_time_string_equals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
 // True for the loopback addresses and names the gate accepts: "localhost",
 // "127.0.0.1", and the IPv6 loopback in bracketed ("[::1]") or bare ("::1")
 // form, in any case. Used for the server's bind host and for Origin/Host
@@ -1548,8 +1564,8 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     set_cors_headers(req, res, "GET, OPTIONS");
 
     const auto authorization = authorize_request(req, "");
-    if (authorization.status != auth_status::authorized) {
-        reject_authorization(res, authorization);
+    if (authorization.result.status != auth_status::authorized) {
+        reject_authorization(res, authorization.result);
         return;
     }
 
@@ -1578,6 +1594,9 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
             return;
         }
         session_dispatchers_[session_id] = session_dispatcher;
+        // Bind the session to the credentials that created it.
+        session_bindings_[session_id] = session_binding{authorization.binding_key,
+                                                        authorization.result.principal};
 
         // Create session thread
         auto thread = std::make_unique<std::thread>([this, session_id, session_uri, session_dispatcher, completion]() {
@@ -1677,15 +1696,14 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
     auto sid_it = req.params.find("session_id");
     std::string session_id = sid_it != req.params.end() ? sid_it->second : "";
-    touch_session(session_id, req.remote_addr);
 
     // Setup response headers
     res.set_header("Content-Type", "application/json");
     set_cors_headers(req, res, "POST, OPTIONS");
 
     const auto authorization = authorize_request(req, session_id);
-    if (authorization.status != auth_status::authorized) {
-        reject_authorization(res, authorization);
+    if (authorization.result.status != auth_status::authorized) {
+        reject_authorization(res, authorization.result);
         return;
     }
 
@@ -1704,17 +1722,19 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         return;
     }
 
-    // Update session activity time
+    // Update session activity time — but only for the session's own caller:
+    // a request whose binding does not match must not extend the idle clock.
     if (!session_id.empty()) {
         std::shared_ptr<event_dispatcher> dispatcher;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto disp_it = session_dispatchers_.find(session_id);
-            if (disp_it != session_dispatchers_.end()) {
+            if (disp_it != session_dispatchers_.end() &&
+                session_binding_matches(session_id, authorization.binding_key)) {
                 dispatcher = disp_it->second;
             }
         }
-        
+
         if (dispatcher) {
             dispatcher->update_activity();
         }
@@ -1737,12 +1757,14 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         return;
     }
     
-    // Check if session exists
+    // Check if the session exists — and belongs to this caller. A mismatched
+    // binding is answered exactly like an unknown session.
     std::shared_ptr<event_dispatcher> dispatcher;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto disp_it = session_dispatchers_.find(session_id);
-        if (disp_it == session_dispatchers_.end()) {
+        if (disp_it == session_dispatchers_.end() ||
+            !session_binding_matches(session_id, authorization.binding_key)) {
             // Handle ping request
             if (req_json["method"] == "ping") {
                 res.status = 202;
@@ -1756,6 +1778,9 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         }
         dispatcher = disp_it->second;
     }
+
+    // The request passed auth and binding: only now does it count as activity.
+    touch_session(session_id, req.remote_addr);
 
     // An explicit null id is an invalid request; notifications omit id.
     if (req_json.contains("id") && req_json["id"].is_null()) {
@@ -1952,8 +1977,8 @@ void server::set_cors_headers(const httplib::Request& req,
     res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
 }
 
-auth_result server::authorize_request(const httplib::Request& req,
-                                      const std::string& session_id) const {
+server::authorization server::authorize_request(const httplib::Request& req,
+                                                const std::string& session_id) const {
     auth_handler handler;
     detailed_auth_handler detailed_handler;
     {
@@ -1963,36 +1988,67 @@ auth_result server::authorize_request(const httplib::Request& req,
     }
 
     if (!handler && !detailed_handler) {
-        return auth_result::allow();
+        // No auth configured: nothing to bind a session to.
+        return {auth_result::allow(), ""};
     }
 
     const std::string auth = req.get_header_value("Authorization");
     constexpr const char* bearer_prefix = "Bearer ";
     if (!starts_with_case_insensitive(auth, bearer_prefix)) {
-        return {auth_status::unauthorized, "", ""};
+        // Empty error keeps the bare "Bearer" challenge: no credentials were
+        // presented, so there is nothing to diagnose.
+        return {auth_result{auth_status::unauthorized, "", ""}, ""};
     }
 
     std::string token = auth.substr(std::string(bearer_prefix).size());
     if (token.empty()) {
-        return {auth_status::unauthorized, "", ""};
+        return {auth_result{auth_status::unauthorized, "", ""}, ""};
     }
 
     try {
         if (detailed_handler) {
-            return detailed_handler(token, session_id);
+            auth_result result = detailed_handler(token, session_id);
+            if (result.status != auth_status::authorized) {
+                return {std::move(result), ""};
+            }
+            // A reported principal binds the session to that identity, so a
+            // refreshed token for the same principal keeps the session. With
+            // no principal reported, the raw token is the binding. Build the
+            // key before moving result: reading result.principal after the
+            // move would see the moved-from (empty) string.
+            const std::string binding_key =
+                result.principal.empty() ? "t:" + token : "p:" + result.principal;
+            return {std::move(result), std::move(binding_key)};
         }
         if (!handler(token, session_id)) {
-            return auth_result::reject();
+            return {auth_result::reject(), ""};
         }
     } catch (const std::exception& e) {
         LOG_WARNING("Auth handler rejected request with exception: ", e.what());
-        return auth_result::reject();
+        return {auth_result::reject(), ""};
     } catch (...) {
         LOG_WARNING("Auth handler rejected request with unknown exception");
-        return auth_result::reject();
+        return {auth_result::reject(), ""};
     }
 
-    return auth_result::allow();
+    return {auth_result::allow(), "t:" + token};
+}
+
+bool server::session_binding_matches(const std::string& session_id,
+                                     const std::string& binding_key) const {
+    // Caller holds mutex_.
+    auto it = session_bindings_.find(session_id);
+    if (it == session_bindings_.end()) {
+        // No binding recorded for this session; treat it as reachable so a
+        // session created before an auth handler was configured (or by an
+        // older code path) keeps working.
+        return true;
+    }
+    if (it->second.key.empty()) {
+        // Created without an auth handler: nothing to bind to.
+        return true;
+    }
+    return constant_time_string_equals(it->second.key, binding_key);
 }
 
 void server::reject_authorization(httplib::Response& res,
@@ -2081,11 +2137,10 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 
     // Get or create session
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
 
     const auto authorization = authorize_request(req, session_id);
-    if (authorization.status != auth_status::authorized) {
-        reject_authorization(res, authorization);
+    if (authorization.result.status != auth_status::authorized) {
+        reject_authorization(res, authorization.result);
         return;
     }
 
@@ -2149,10 +2204,13 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         is_initialize = true;
     }
 
-    // Reject re-initialization on an existing session
+    // Reject re-initialization on an existing session. A session id whose
+    // binding does not match this caller is invisible here, exactly like an
+    // unknown session: the request falls through to fresh-session creation.
     if (is_initialize && !session_id.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (session_dispatchers_.find(session_id) != session_dispatchers_.end()) {
+        if (session_dispatchers_.find(session_id) != session_dispatchers_.end() &&
+            session_binding_matches(session_id, authorization.binding_key)) {
             set_jsonrpc_error(res, 400, request_id_or_null(body),
                               error_code::invalid_request,
                               "Session already initialized. Delete and re-create.");
@@ -2171,14 +2229,18 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto dispatcher_it = session_dispatchers_.find(session_id);
-            if (dispatcher_it == session_dispatchers_.end()) {
-                // Session expired or invalid — client must re-initialize
+            if (dispatcher_it == session_dispatchers_.end() ||
+                !session_binding_matches(session_id, authorization.binding_key)) {
+                // Session expired, invalid, or not this caller's — client
+                // must re-initialize.
                 set_jsonrpc_error(res, 404, request_id_or_null(body),
                                   error_code::invalid_request, "Session not found");
                 return;
             }
             dispatcher = dispatcher_it->second;
         }
+        // Auth and binding passed: only now does the request count as activity.
+        touch_session(session_id, req.remote_addr);
         auto [vstatus, vmsg] = validate_protocol_version_header(req, session_id);
         if (vstatus != 200) {
             res.status = vstatus;
@@ -2241,6 +2303,9 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
                 return;
             }
             session_dispatchers_[session_id] = session_dispatcher;
+            // Bind the session to the credentials that created it.
+            session_bindings_[session_id] = session_binding{authorization.binding_key,
+                                                            authorization.result.principal};
         }
 
         // Every unsuccessful initialize must release its reservation, including
@@ -2281,10 +2346,9 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
     set_cors_headers(req, res, "GET, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
     const auto authorization = authorize_request(req, session_id);
-    if (authorization.status != auth_status::authorized) {
-        reject_authorization(res, authorization);
+    if (authorization.result.status != auth_status::authorized) {
+        reject_authorization(res, authorization.result);
         return;
     }
 
@@ -2299,18 +2363,21 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         return;
     }
 
-    // Validate session
+    // Validate session — and its binding: a mismatched caller is answered
+    // exactly like an unknown session.
     std::shared_ptr<event_dispatcher> dispatcher;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = session_dispatchers_.find(session_id);
-        if (it == session_dispatchers_.end()) {
+        if (it == session_dispatchers_.end() ||
+            !session_binding_matches(session_id, authorization.binding_key)) {
             set_jsonrpc_error(res, 404, nullptr, error_code::invalid_request,
                               "Session not found");
             return;
         }
         dispatcher = it->second;
     }
+    touch_session(session_id, req.remote_addr);
 
     if (!is_session_initialized(session_id)) {
         set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request,
@@ -2372,10 +2439,9 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
     set_cors_headers(req, res, "DELETE, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
     const auto authorization = authorize_request(req, session_id);
-    if (authorization.status != auth_status::authorized) {
-        reject_authorization(res, authorization);
+    if (authorization.result.status != auth_status::authorized) {
+        reject_authorization(res, authorization.result);
         return;
     }
 
@@ -2392,12 +2458,14 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
+        if (session_dispatchers_.find(session_id) == session_dispatchers_.end() ||
+            !session_binding_matches(session_id, authorization.binding_key)) {
             set_jsonrpc_error(res, 404, nullptr, error_code::invalid_request,
                               "Session not found");
             return;
         }
     }
+    touch_session(session_id, req.remote_addr);
 
     auto [vstatus, vmsg] = validate_protocol_version_header(req, session_id);
     if (vstatus != 200) {
@@ -3032,6 +3100,7 @@ void server::close_session(const std::string& session_id) {
         session_initialized_.erase(session_id);
         session_protocol_versions_.erase(session_id);
         session_clients_.erase(session_id);
+        session_bindings_.erase(session_id);
         session_log_levels_.erase(session_id);
         in_flight_requests_.erase(session_id);
         // Copy cleanup handlers so we can invoke them without holding the lock.
