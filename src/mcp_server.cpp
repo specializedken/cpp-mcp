@@ -91,12 +91,72 @@ bool constant_time_string_equals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+// Escape one request-derived string before it reaches the logs. Control
+// characters (which could forge a log line or paint a terminal) become
+// visible \xNN text, and anything past 256 bytes is cut with a marker naming
+// the original length so one hostile argument cannot bloat a line. Valid
+// UTF-8 above 0x7F is left alone: it is printable text, not a control code.
+// The cap is applied to the escaped output in whole units, so neither a
+// \xNN escape nor a multi-byte UTF-8 sequence is ever split.
+std::string log_safe(std::string_view value) {
+    static constexpr size_t kMaxLoggedBytes = 256;
+
+    std::string out;
+    out.reserve(kMaxLoggedBytes + 24);
+    bool cut = false;
+
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c < 0x20 || c == 0x7F) {
+            // One \xNN unit, copied whole or not at all.
+            if (out.size() + 4 > kMaxLoggedBytes) {
+                cut = true;
+                break;
+            }
+            static const char hex[] = "0123456789abcdef";
+            out += '\\';
+            out += 'x';
+            out += hex[(c >> 4) & 0x0F];
+            out += hex[c & 0x0F];
+        } else if (c >= 0x80) {
+            // Copy the whole UTF-8 sequence as one unit so a cut cannot
+            // split it; an invalid lead byte simply travels on its own.
+            size_t seq_len = 1;
+            if ((c & 0xE0) == 0xC0) seq_len = 2;
+            else if ((c & 0xF0) == 0xE0) seq_len = 3;
+            else if ((c & 0xF8) == 0xF0) seq_len = 4;
+            if (i + seq_len > value.size() || out.size() + seq_len > kMaxLoggedBytes) {
+                cut = true;
+                break;
+            }
+            out.append(value, i, seq_len);
+            i += seq_len - 1;
+        } else {
+            if (out.size() + 1 > kMaxLoggedBytes) {
+                cut = true;
+                break;
+            }
+            out += static_cast<char>(c);
+        }
+    }
+
+    if (cut) {
+        out += "...(";
+        out += std::to_string(value.size());
+        out += " bytes)";
+    }
+    return out;
+}
+
 // Session ids are truncated for the logs: the first 8 characters plus an
 // ellipsis. A log reader must not be able to lift a usable session id out of
 // the logs; 8 hex characters are far short of a full UUID and still enough
-// to correlate lines that refer to the same session.
+// to correlate lines that refer to the same session. The truncated id also
+// goes through log_safe so a crafted id cannot smuggle control characters.
 std::string log_session(const std::string& session_id) {
-    return session_id.size() > 8 ? session_id.substr(0, 8) + "..." : session_id;
+    const std::string truncated =
+        session_id.size() > 8 ? session_id.substr(0, 8) + "..." : session_id;
+    return log_safe(truncated);
 }
 
 // True for the loopback addresses and names the gate accepts: "localhost",
@@ -806,7 +866,7 @@ server::server(const server::configuration& conf)
                 std::rethrow_exception(ep);
             }
         } catch (const std::exception& e) {
-            LOG_ERROR("Unhandled HTTP handler exception: ", e.what());
+            LOG_ERROR("Unhandled HTTP handler exception: ", log_safe(e.what()));
         } catch (...) {
             LOG_ERROR("Unhandled unknown HTTP handler exception");
         }
@@ -859,30 +919,35 @@ bool server::start(bool blocking) {
         // Setup JSON-RPC endpoint (legacy HTTP+SSE transport)
         http_server_->Post(msg_endpoint_.c_str(), [this](const httplib::Request& req, httplib::Response& res) {
             this->handle_jsonrpc(req, res);
-            LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"POST ", req.path, " HTTP/1.1\" ", res.status);
+            LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"POST ", log_safe(req.path),
+                     " HTTP/1.1\" ", res.status);
         });
 
         // Setup SSE endpoint (legacy 2024-11-05 transport)
         http_server_->Get(sse_endpoint_.c_str(), [this](const httplib::Request& req, httplib::Response& res) {
             this->handle_sse(req, res);
-            LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"GET ", req.path, " HTTP/1.1\" ", res.status);
+            LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"GET ", log_safe(req.path),
+                     " HTTP/1.1\" ", res.status);
         });
     }
 
     // Streamable HTTP transport (2025-03-26)
     http_server_->Post(mcp_endpoint_.c_str(), [this](const httplib::Request& req, httplib::Response& res) {
         this->handle_mcp_post(req, res);
-        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"POST ", req.path, " HTTP/1.1\" ", res.status);
+        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"POST ", log_safe(req.path),
+                 " HTTP/1.1\" ", res.status);
     });
 
     http_server_->Get(mcp_endpoint_.c_str(), [this](const httplib::Request& req, httplib::Response& res) {
         this->handle_mcp_get(req, res);
-        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"GET ", req.path, " HTTP/1.1\" ", res.status);
+        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"GET ", log_safe(req.path),
+                 " HTTP/1.1\" ", res.status);
     });
 
     http_server_->Delete(mcp_endpoint_.c_str(), [this](const httplib::Request& req, httplib::Response& res) {
         this->handle_mcp_delete(req, res);
-        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"DELETE ", req.path, " HTTP/1.1\" ", res.status);
+        LOG_INFO(req.remote_addr, ":", req.remote_port, " - \"DELETE ", log_safe(req.path),
+                 " HTTP/1.1\" ", res.status);
     });
     
     start_maintenance_thread();
@@ -993,7 +1058,7 @@ void server::stop() {
                 try {
                     stop_impl();
                 } catch (const std::exception& e) {
-                    LOG_ERROR("Exception while stopping MCP server: ", e.what());
+                    LOG_ERROR("Exception while stopping MCP server: ", log_safe(e.what()));
                 } catch (...) {
                     LOG_ERROR("Unknown exception while stopping MCP server");
                 }
@@ -1547,7 +1612,8 @@ void server::register_tool(const tool& tool, tool_handler handler) {
                                                     "Tool execution failed")}}
                 });
             } catch (const std::exception& e) {
-                LOG_ERROR("Tool handler exception for ", tool_name, ": ", e.what());
+                LOG_ERROR("Tool handler exception for ", log_safe(tool_name), ": ",
+                          log_safe(e.what()));
                 tool_result["isError"] = true;
                 tool_result["content"] = json::array({
                     {{"type", "text"},
@@ -1780,12 +1846,13 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
                         }
                         session_dispatcher->update_activity();
                     } catch (const std::exception& e) {
-                        LOG_ERROR("Failed to send keepalive: ", e.what());
+                        LOG_ERROR("Failed to send keepalive: ", log_safe(e.what()));
                         break;
                     }
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("SSE session thread exception: ", log_session(session_id), ", ", e.what());
+                LOG_ERROR("SSE session thread exception: ", log_session(session_id), ", ",
+                          log_safe(e.what()));
             }
         
             close_session(session_id);
@@ -1820,7 +1887,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
 
             return true;
         } catch (const std::exception& e) {
-            LOG_ERROR("SSE content provider exception: ", e.what());
+            LOG_ERROR("SSE content provider exception: ", log_safe(e.what()));
             
             close_session(session_id);
             
@@ -1887,7 +1954,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     try {
         req_json = json::parse(req.body);
     } catch (const json::exception& e) {
-        LOG_ERROR("Failed to parse JSON request: ", e.what());
+        LOG_ERROR("Failed to parse JSON request: ", log_safe(e.what()));
         res.status = 400;
         res.set_content("{\"error\":\"Invalid JSON\"}", "application/json");
         return;
@@ -1938,7 +2005,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             mcp_req.params = req_json["params"];
         }
     } catch (const std::exception& e) {
-        LOG_ERROR("Failed to create request object: ", e.what());
+        LOG_ERROR("Failed to create request object: ", log_safe(e.what()));
         res.status = 400;
         res.set_content("{\"error\":\"Invalid request format\"}", "application/json");
         return;
@@ -1957,7 +2024,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
                 process_request(mcp_req, session_id, remote_addr);
             });
         } catch (const std::exception& e) {
-            LOG_WARNING("Failed to enqueue notification: ", e.what());
+            LOG_WARNING("Failed to enqueue notification: ", log_safe(e.what()));
             res.status = 503;
             res.set_content("{\"error\":\"Server busy\"}", "application/json");
             return;
@@ -1992,7 +2059,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             }
         });
     } catch (const std::exception& e) {
-        LOG_WARNING("Failed to enqueue request: ", e.what());
+        LOG_WARNING("Failed to enqueue request: ", log_safe(e.what()));
         res.status = 503;
         res.set_content("{\"error\":\"Server busy\"}", "application/json");
         return;
@@ -2160,7 +2227,7 @@ server::authorization server::authorize_request(const httplib::Request& req,
             return {auth_result::reject(), ""};
         }
     } catch (const std::exception& e) {
-        LOG_WARNING("Auth handler rejected request with exception: ", e.what());
+        LOG_WARNING("Auth handler rejected request with exception: ", log_safe(e.what()));
         return {auth_result::reject(), ""};
     } catch (...) {
         LOG_WARNING("Auth handler rejected request with unknown exception");
@@ -2320,7 +2387,7 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     try {
         body = json::parse(req.body);
     } catch (const json::exception& e) {
-        LOG_ERROR("Failed to parse JSON: ", e.what());
+        LOG_ERROR("Failed to parse JSON: ", log_safe(e.what()));
         res.status = 400;
         res.set_content(
             response::create_error(nullptr, error_code::parse_error, "Invalid JSON").to_json().dump(),
@@ -2408,7 +2475,7 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         set_jsonrpc_error(res, 400, request_id_or_null(body), e.code(), e.what());
         return;
     } catch (const std::exception& e) {
-        LOG_WARNING("Invalid JSON-RPC request: ", e.what());
+        LOG_WARNING("Invalid JSON-RPC request: ", log_safe(e.what()));
         set_jsonrpc_error(res, 400, request_id_or_null(body), error_code::invalid_request,
                           "Invalid JSON-RPC request");
         return;
@@ -2653,9 +2720,10 @@ json server::process_request(const request& req,
             try {
                 handler(req.params, session_id);
             } catch (const std::exception& e) {
-                LOG_ERROR("Notification handler exception for ", req.method, ": ", e.what());
+                LOG_ERROR("Notification handler exception for ", log_safe(req.method), ": ",
+                          log_safe(e.what()));
             } catch (...) {
-                LOG_ERROR("Unknown notification handler exception for ", req.method);
+                LOG_ERROR("Unknown notification handler exception for ", log_safe(req.method));
             }
         }
 
@@ -2664,7 +2732,7 @@ json server::process_request(const request& req,
     
     // Process method call
     try {
-        LOG_INFO("Processing method call: ", req.method);
+        LOG_INFO("Processing method call: ", log_safe(req.method));
         
         // Special case: initialization
         if (req.method == "initialize") {
@@ -2749,16 +2817,16 @@ json server::process_request(const request& req,
             } guard{*this, session_id, rid};
 
             // Call handler
-            LOG_INFO("Calling method handler: ", req.method);            
+            LOG_INFO("Calling method handler: ", log_safe(req.method));            
             json result = handler(req.params, session_id);
             
             // Create success response
-            LOG_INFO("Method call successful: ", req.method);
+            LOG_INFO("Method call successful: ", log_safe(req.method));
             return response::create_success(req.id, result).to_json();
         }
         
         // Method not found
-        LOG_WARNING("Method not found: ", req.method);
+        LOG_WARNING("Method not found: ", log_safe(req.method));
         return response::create_error(
             req.id,
             error_code::method_not_found,
@@ -2766,7 +2834,8 @@ json server::process_request(const request& req,
         ).to_json();
     } catch (const mcp_exception& e) {
         // MCP exception
-        LOG_ERROR("MCP exception: ", e.what(), ", code: ", static_cast<int>(e.code()));
+        LOG_ERROR("MCP exception: ", log_safe(e.what()), ", code: ",
+                  static_cast<int>(e.code()));
         return response::create_error(
             req.id,
             e.code(),
@@ -2774,7 +2843,7 @@ json server::process_request(const request& req,
         ).to_json();
     } catch (const std::exception& e) {
         // Other exceptions
-        LOG_ERROR("Exception while processing request: ", e.what());
+        LOG_ERROR("Exception while processing request: ", log_safe(e.what()));
         return response::create_error(
             req.id,
             error_code::internal_error,
@@ -2811,7 +2880,7 @@ json server::handle_initialize(const request& req,
     }
 
     std::string requested_version = params["protocolVersion"].get<std::string>();
-    LOG_INFO("Client requested protocol version: ", requested_version);
+    LOG_INFO("Client requested protocol version: ", log_safe(requested_version));
 
     // Spec: if the client requests a version we support, return that version;
     // otherwise return our latest supported version and let the client decide
@@ -2820,7 +2889,7 @@ json server::handle_initialize(const request& req,
     if (is_supported_version(requested_version)) {
         negotiated_version = requested_version;
     } else {
-        LOG_WARNING("Client requested unsupported version ", requested_version,
+        LOG_WARNING("Client requested unsupported version ", log_safe(requested_version),
                     ", falling back to latest ", LATEST_MCP_VERSION);
         negotiated_version = LATEST_MCP_VERSION;
     }
@@ -2842,7 +2911,7 @@ json server::handle_initialize(const request& req,
     }
 
     // Log connection
-    LOG_INFO("Client connected: ", client_name, " ", client_version);
+    LOG_INFO("Client connected: ", log_safe(client_name), " ", log_safe(client_version));
     
     // Return server info and capabilities
     json server_info = {
@@ -3082,7 +3151,7 @@ bool server::is_session_initialized(const std::string& session_id) const {
         auto it = session_initialized_.find(session_id);
         return (it != session_initialized_.end() && it->second);
     } catch (const std::exception& e) {
-        LOG_ERROR("Exception checking if session is initialized: ", e.what());
+        LOG_ERROR("Exception checking if session is initialized: ", log_safe(e.what()));
         return false;
     }
 }
@@ -3108,7 +3177,7 @@ void server::set_session_initialized(const std::string& session_id, bool initial
 
         session_initialized_[session_id] = initialized;
     } catch (const std::exception& e) {
-        LOG_ERROR("Exception setting session initialization state: ", e.what());
+        LOG_ERROR("Exception setting session initialization state: ", log_safe(e.what()));
     }
 }
 
@@ -3167,7 +3236,7 @@ void server::start_maintenance_thread() {
                 check_inactive_sessions();
                 reap_finished_sse_threads();
             } catch (const std::exception& e) {
-                LOG_ERROR("Exception in maintenance thread: ", e.what());
+                LOG_ERROR("Exception in maintenance thread: ", log_safe(e.what()));
             } catch (...) {
                 LOG_ERROR("Unknown exception in maintenance thread");
             }
@@ -3189,7 +3258,7 @@ void server::stop_maintenance_thread() {
         try {
             thread_to_join->join();
         } catch (const std::exception& e) {
-            LOG_ERROR("Failed to join maintenance thread: ", e.what());
+            LOG_ERROR("Failed to join maintenance thread: ", log_safe(e.what()));
         }
     }
 }
@@ -3268,7 +3337,8 @@ void server::close_session(const std::string& session_id) {
             try {
                 handler(session_id);
             } catch (const std::exception& e) {
-                LOG_WARNING("Session cleanup handler threw: ", log_session(session_id), ", ", e.what());
+                LOG_WARNING("Session cleanup handler threw: ", log_session(session_id), ", ",
+                            log_safe(e.what()));
             } catch (...) {
                 LOG_WARNING("Session cleanup handler threw unknown exception: ", log_session(session_id));
             }

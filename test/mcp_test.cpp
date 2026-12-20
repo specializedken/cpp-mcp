@@ -1793,6 +1793,145 @@ TEST(SessionLogs, FullSessionIdNeverLogged) {
 }
 #endif
 
+// ===========================================================================
+// Log hygiene for request-derived strings
+// ===========================================================================
+#ifndef _WIN32
+// Strings from the network reach LOG_* as is unless they pass through the
+// escaping helper: a newline or ANSI sequence in a tool name, method name,
+// URI or client info would otherwise forge log lines or paint the terminal,
+// and one huge argument would bloat a line without bound. Capture stderr
+// and exercise the escaping and cut paths through real requests.
+TEST(LogHygiene, EscapesAndTruncatesRequestDerivedStrings) {
+    set_log_level(log_level::info);
+
+    int pipe_fds[2];
+    ASSERT_EQ(0, pipe(pipe_fds));
+    const int saved_fd2 = dup(2);
+    ASSERT_GE(saved_fd2, 0);
+    ASSERT_NE(-1, dup2(pipe_fds[1], 2));  // returns the new fd, not 0
+    close(pipe_fds[1]);  // fd 2 keeps the only remaining write reference
+
+    // Restores fd 2 even when a request below fails. Its scope must end
+    // before the drain: EOF on the pipe needs every write reference gone.
+    struct Fd2Restorer {
+        int saved;
+        ~Fd2Restorer() {
+            dup2(saved, 2);
+            close(saved);
+        }
+    };
+
+    std::string captured;
+    {
+        Fd2Restorer restorer{saved_fd2};
+
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = next_port();
+        conf.name = "LogHygiene";
+        conf.version = "1.0.0";
+        conf.max_sessions = 10;
+        server srv(conf);
+
+        // A tool whose name carries control characters and whose handler
+        // fails with a message that does too: calling it must log both.
+        auto nasty = tool_builder("NASTY\nTOOL\x1b[31m")
+                         .with_description("Nasty")
+                         .with_string_param("text", "text")
+                         .build();
+        srv.register_tool(nasty, [](const json& args, const std::string&) -> json {
+            (void)args;
+            throw std::runtime_error("boom\nred\x1b[31m");
+        });
+        srv.register_resource_template(
+            "test://items/{id}", "item", "text/plain", "Item",
+            [](const std::string&, const std::map<std::string, std::string>&,
+               const std::string&) -> json { return json::object(); });
+
+        ASSERT_TRUE(srv.start(false));
+        // Give the server a moment to bind
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        httplib::Client cli("127.0.0.1", conf.port);
+        cli.set_connection_timeout(2);
+        cli.set_read_timeout(5);
+
+        // The "Client connected" INFO site logs the client info strings.
+        json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                     {"params", {{"protocolVersion", MCP_VERSION},
+                                 {"clientInfo", {{"name", "CLI\nEVIL\x1b[31m"},
+                                                 {"version", "1"}}},
+                                 {"capabilities", json::object()}}}};
+        auto init_res = mcp_post(cli, "/mcp", init);
+        const std::string sid = init_res.value("_session_id", "");
+        ASSERT_FALSE(sid.empty());
+
+        json initialized = {{"jsonrpc", "2.0"},
+                            {"method", "notifications/initialized"}};
+        mcp_post(cli, "/mcp", initialized, sid);
+
+        // The tool handler exception site logs the tool name and the error.
+        json call = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                     {"params", {{"name", "NASTY\nTOOL\x1b[31m"},
+                                 {"arguments", {{"text", "hi"}}}}}};
+        mcp_post(cli, "/mcp", call, sid);
+
+        // An unknown method is logged before dispatch and again as not
+        // found; the name carries control characters.
+        json weird = {{"jsonrpc", "2.0"}, {"id", 3},
+                      {"method", "weird\nmethod\x1b[31m"}};
+        mcp_post(cli, "/mcp", weird, sid);
+
+        // A 1000-byte method name is past the cut: the log must show the
+        // marker with the original length instead of the whole payload.
+        json huge = {{"jsonrpc", "2.0"}, {"id", 4},
+                     {"method", std::string(1000, 'y')}};
+        mcp_post(cli, "/mcp", huge, sid);
+
+        // The resource-not-found error carries the URI into the exception
+        // log site; the URI carries control characters.
+        json read = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "resources/read"},
+                     {"params", {{"uri", "test://items/a\nb\x1b[31m"}}}};
+        mcp_post(cli, "/mcp", read, sid);
+
+        srv.stop();
+    }  // server stopped and fd 2 restored, in that order
+
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0) {
+        captured.append(buf, static_cast<size_t>(n));
+    }
+    close(pipe_fds[0]);
+
+    // The escaped forms are what reaches the log.
+    EXPECT_NE(captured.find("CLI\\x0aEVIL\\x1b[31m"), std::string::npos)
+        << "clientInfo should be logged escaped";
+    EXPECT_NE(captured.find("NASTY\\x0aTOOL\\x1b[31m"), std::string::npos)
+        << "the tool name should be logged escaped";
+    EXPECT_NE(captured.find("boom\\x0ared\\x1b[31m"), std::string::npos)
+        << "the tool error text should be logged escaped";
+    EXPECT_NE(captured.find("weird\\x0amethod\\x1b[31m"), std::string::npos)
+        << "the method name should be logged escaped";
+    // No raw payload sequence may survive. Only payload-specific sequences
+    // are checked: the logger emits its own ANSI color codes around every
+    // level tag, so a bare escape sequence proves nothing here.
+    EXPECT_EQ(captured.find("CLI\nEVIL"), std::string::npos)
+        << "a raw payload newline must not reach the logs";
+    EXPECT_EQ(captured.find("NASTY\nTOOL"), std::string::npos)
+        << "a raw payload newline must not reach the logs";
+    EXPECT_EQ(captured.find("weird\nmethod"), std::string::npos)
+        << "a raw payload newline must not reach the logs";
+    // The cut marker names the original length, and the payload body is cut.
+    EXPECT_NE(captured.find("...(1000 bytes)"), std::string::npos)
+        << "the cut marker should name the original length";
+    const std::string run(300, 'y');
+    EXPECT_EQ(captured.find(run), std::string::npos)
+        << "a 300-byte run of the payload must not survive the cut";
+}
+#endif
+
 // start(false) must report the bind outcome, not just that a thread was
 // spawned. Before this, listen() ran bind and accept-loop together on the
 // worker, so start() returned true for a server that never bound and the host
