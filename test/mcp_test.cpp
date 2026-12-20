@@ -2824,6 +2824,206 @@ TEST_F(ServerTest, SseEndpointReturnsEventStream) {
     EXPECT_TRUE(got_data.load());
 }
 
+namespace {
+
+// Accumulates what a legacy /sse connection pushes back, so a test can read
+// the answers the legacy transport sends over the stream. The reader thread
+// ends when the connection closes; request_stop makes the receiver return
+// false on the next chunk, and one more server event then closes it.
+class sse_capture {
+public:
+    explicit sse_capture(int port) : cli_("127.0.0.1", port) {
+        // Keepalives arrive every few seconds; the timeout is a backstop so
+        // a stuck reader cannot outlive the test by much.
+        cli_.set_read_timeout(10);
+    }
+
+    ~sse_capture() {
+        request_stop();
+        if (reader_.joinable()) reader_.join();
+    }
+
+    void start() {
+        reader_ = std::thread([this]() {
+            cli_.Get("/sse", [this](const char* data, size_t len) -> bool {
+                std::lock_guard<std::mutex> lock(mtx_);
+                buf_.append(data, len);
+                return !done_.load();
+            });
+        });
+    }
+
+    // Waits until the stream holds the marker; false on timeout.
+    bool wait_for(const std::string& marker, int timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (contains(marker)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        return contains(marker);
+    }
+
+    // The data payload of the first frame containing the marker, or "".
+    std::string frame_with(const std::string& marker) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        size_t pos = 0;
+        while (pos < buf_.size()) {
+            const size_t frame_end = buf_.find("\r\n\r\n", pos);
+            if (frame_end == std::string::npos) return "";
+            const std::string frame = buf_.substr(pos, frame_end - pos);
+            pos = frame_end + 4;
+            if (frame.find(marker) == std::string::npos) continue;
+            const size_t data_at = frame.find("data: ");
+            if (data_at == std::string::npos) return "";
+            return frame.substr(data_at + 6);
+        }
+        return "";
+    }
+
+    void request_stop() { done_.store(true); }
+
+private:
+    bool contains(const std::string& marker) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return buf_.find(marker) != std::string::npos;
+    }
+
+    httplib::Client cli_;
+    std::thread reader_;
+    std::mutex mtx_;
+    std::string buf_;
+    std::atomic<bool> done_{false};
+};
+
+// Reads the session id out of the endpoint event's data payload.
+std::string sse_session_id(const std::string& endpoint_frame) {
+    const size_t sid_at = endpoint_frame.find("session_id=");
+    if (sid_at == std::string::npos) return "";
+    std::string sid = endpoint_frame.substr(sid_at + std::string("session_id=").size());
+    const size_t sid_end = sid.find_first_of("\r\n");
+    if (sid_end != std::string::npos) sid = sid.substr(0, sid_end);
+    return sid;
+}
+
+json legacy_initialize_request(int id, const std::string& client_name,
+                               const std::string& client_version) {
+    return {{"jsonrpc", "2.0"}, {"id", id}, {"method", "initialize"},
+            {"params", {{"protocolVersion", MCP_VERSION},
+                        {"clientInfo", {{"name", client_name},
+                                        {"version", client_version}}},
+                        {"capabilities", json::object()}}}};
+}
+
+}  // namespace
+
+// The legacy transport routes initialize into process_request, which used to
+// run handle_initialize again on an already initialized session and
+// overwrite its client info and negotiated version. The second initialize
+// must be refused with a JSON-RPC error on the stream, and the session must
+// keep the first client's identity.
+TEST_F(ServerTest, LegacyReInitializeIsRefused) {
+    sse_capture stream(port_);
+    stream.start();
+
+    // The endpoint event carries the session id the POSTs must use.
+    ASSERT_TRUE(stream.wait_for("event: endpoint", 2000));
+    const std::string sid = sse_session_id(stream.frame_with("event: endpoint"));
+    ASSERT_FALSE(sid.empty());
+
+    const auto post_legacy = [&](const json& body) {
+        return mcp_post_text(*cli_, "/message?session_id=" + sid, body.dump());
+    };
+
+    ASSERT_EQ(post_legacy(legacy_initialize_request(1, "FirstClient", "1.0"))["_status"],
+              202);
+    ASSERT_TRUE(stream.wait_for("serverInfo", 2000))
+        << "the initialize answer should arrive on the stream";
+
+    json initialized = {{"jsonrpc", "2.0"},
+                        {"method", "notifications/initialized"}};
+    ASSERT_EQ(post_legacy(initialized)["_status"], 202);
+
+    // A second initialize with a different client must be refused.
+    ASSERT_EQ(post_legacy(legacy_initialize_request(3, "SecondClient", "2.0"))["_status"],
+              202);
+    ASSERT_TRUE(stream.wait_for("Session already initialized", 3000))
+        << "the refusal should arrive on the stream";
+
+    const std::string frame = stream.frame_with("Session already initialized");
+    json answer;
+    ASSERT_NO_THROW(answer = json::parse(frame)) << frame;
+    EXPECT_EQ(answer["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(answer["error"]["message"], "Session already initialized");
+    EXPECT_EQ(answer["id"], 3);
+
+    // The session still belongs to the first client.
+    bool found = false;
+    for (const auto& info : srv_->get_sessions()) {
+        if (info.session_id == sid) {
+            found = true;
+            EXPECT_EQ(info.client_name, "FirstClient");
+            EXPECT_EQ(info.protocol_version, MCP_VERSION);
+        }
+    }
+    EXPECT_TRUE(found) << "the session should still exist";
+
+    // One more request gives the reader a chunk to notice the stop on.
+    stream.request_stop();
+    json ping = {{"jsonrpc", "2.0"}, {"id", 99}, {"method", "ping"}};
+    post_legacy(ping);
+}
+
+// The re-init refusal cannot wait for notifications/initialized: a legacy
+// session exists before its first initialize, so the client entry
+// handle_initialize writes is the signal. A session that initialized but
+// never sent the notification must be refused too.
+TEST_F(ServerTest, LegacyReInitializeWithoutInitializedNotificationIsRefused) {
+    sse_capture stream(port_);
+    stream.start();
+
+    ASSERT_TRUE(stream.wait_for("event: endpoint", 2000));
+    const std::string sid = sse_session_id(stream.frame_with("event: endpoint"));
+    ASSERT_FALSE(sid.empty());
+
+    const auto post_legacy = [&](const json& body) {
+        return mcp_post_text(*cli_, "/message?session_id=" + sid, body.dump());
+    };
+
+    ASSERT_EQ(post_legacy(legacy_initialize_request(1, "FirstClient", "1.0"))["_status"],
+              202);
+    ASSERT_TRUE(stream.wait_for("serverInfo", 2000))
+        << "the initialize answer should arrive on the stream";
+
+    // No notifications/initialized here: the session is still uninitialized
+    // when the second initialize arrives.
+
+    ASSERT_EQ(post_legacy(legacy_initialize_request(3, "SecondClient", "2.0"))["_status"],
+              202);
+    ASSERT_TRUE(stream.wait_for("Session already initialized", 3000))
+        << "the refusal should arrive on the stream";
+
+    const std::string frame = stream.frame_with("Session already initialized");
+    json answer;
+    ASSERT_NO_THROW(answer = json::parse(frame)) << frame;
+    EXPECT_EQ(answer["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(answer["id"], 3);
+
+    bool found = false;
+    for (const auto& info : srv_->get_sessions()) {
+        if (info.session_id == sid) {
+            found = true;
+            EXPECT_EQ(info.client_name, "FirstClient");
+            EXPECT_EQ(info.protocol_version, MCP_VERSION);
+        }
+    }
+    EXPECT_TRUE(found) << "the session should still exist";
+
+    stream.request_stop();
+    json ping = {{"jsonrpc", "2.0"}, {"id", 99}, {"method", "ping"}};
+    post_legacy(ping);
+}
+
 TEST(LegacySseTransport, CanBeDisabled) {
     int port = next_port();
     server::configuration conf;

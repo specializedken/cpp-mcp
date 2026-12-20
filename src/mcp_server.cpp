@@ -2746,6 +2746,16 @@ json server::process_request(const request& req,
         
         // Special case: initialization
         if (req.method == "initialize") {
+            // The legacy transport routes initialize here; /mcp refuses a
+            // second one earlier, by session existence. A legacy session
+            // exists before its first initialize, so the client entry
+            // handle_initialize records is the signal that an initialize
+            // already ran. Refuse rather than overwrite the first client's
+            // identity and negotiated version.
+            if (session_has_client_info(session_id)) {
+                return response::create_error(req.id, error_code::invalid_request,
+                                              "Session already initialized").to_json();
+            }
             return handle_initialize(req, session_id, remote_addr);
         } else if (req.method == "ping") {
             return response::create_success(req.id, json::object()).to_json();
@@ -3164,6 +3174,18 @@ bool server::is_session_initialized(const std::string& session_id) const {
         LOG_ERROR("Exception checking if session is initialized: ", log_safe(e.what()));
         return false;
     }
+}
+
+bool server::session_has_client_info(const std::string& session_id) const {
+    // handle_initialize records the client entry the moment it accepts an
+    // initialize, before notifications/initialized arrives. So the entry's
+    // presence is the signal that an initialize already ran for this session,
+    // even when the session never sent the notification.
+    if (session_id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return session_clients_.find(session_id) != session_clients_.end();
 }
 
 void server::set_session_initialized(const std::string& session_id, bool initialized) {

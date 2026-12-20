@@ -1033,6 +1033,9 @@ private:
     
     // Check if a session is initialized
     bool is_session_initialized(const std::string& session_id) const;
+
+    // True once handle_initialize has recorded this session's client info
+    bool session_has_client_info(const std::string& session_id) const;
     
     // Set session initialization status
     void set_session_initialized(const std::string& session_id, bool initialized);
