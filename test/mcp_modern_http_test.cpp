@@ -833,10 +833,11 @@ TEST_F(ModernHttpTest, RemovedMethodNotificationIs404WithNoId) {
 
 TEST_F(ModernHttpTest, HandlerErrorsAre200LikeLegacy) {
     start();
+    // An unknown tool is a handler-raised -32602: still a 200.
     auto tool_err = post(call_request("nosuchtool"));
     ASSERT_TRUE(tool_err);
     EXPECT_EQ(tool_err->status, 200);
-    EXPECT_TRUE(body_of(tool_err)["result"]["isError"].get<bool>());
+    EXPECT_EQ(code_of(tool_err), -32602);
     auto boom = post(modern_request("test/boom", json::object()));
     ASSERT_TRUE(boom);
     EXPECT_EQ(boom->status, 200);
