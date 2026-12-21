@@ -56,6 +56,12 @@ endif()
 enable_testing()
 add_test(NAME ${TEST_PROJECT_NAME} COMMAND ${TEST_PROJECT_NAME})
 
+# Compile-only: the public header builds without the tuning macros the
+# library's CMake defines, as it does for projects that compile the sources
+# with their own build. An object library, never linked anywhere.
+add_library(mcp_header_defaults_check OBJECT header_defaults_check.cpp)
+target_link_libraries(mcp_header_defaults_check PRIVATE mcp)
+
 add_custom_target(run_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --verbose
     DEPENDS ${TEST_PROJECT_NAME}
