@@ -3131,7 +3131,17 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
         }
         dispatcher = it->second;
     }
-    
+
+    deliver_jsonrpc(session_id, dispatcher, message);
+}
+
+// Delivery half of send_jsonrpc() with the dispatcher already resolved, so
+// broadcasts can snapshot targets under mutex_ and do all queue work outside
+// it. A stalled session then blocks only its own stream's writer, not the
+// dispatcher mutex shared by every session.
+void server::deliver_jsonrpc(const std::string& session_id,
+                             const std::shared_ptr<event_dispatcher>& dispatcher,
+                             const json& message) {
     // Confirm dispatcher is still valid
     if (!dispatcher || dispatcher->is_closed()) {
         LOG_WARNING("Cannot send to closed session: ", log_session(session_id));
@@ -3150,7 +3160,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     std::stringstream ss;
     ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
     bool result = dispatcher->send_event(ss.str());
-    
+
     if (!result) {
         LOG_ERROR("Failed to send message to session: ", log_session(session_id));
     }
@@ -3161,18 +3171,27 @@ void server::send_request(const std::string& session_id, const request& req) {
 }
 
 void server::broadcast_notification(const request& notification) {
-    std::vector<std::string> sessions;
+    // Snapshot targets under the lock; delivery happens outside it so one
+    // stalled session cannot hold up the others.
+    std::vector<std::pair<std::string, std::shared_ptr<event_dispatcher>>> targets;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& [sid, initialized] : session_initialized_) {
             if (initialized) {
-                sessions.push_back(sid);
+                auto it = session_dispatchers_.find(sid);
+                targets.emplace_back(
+                    sid, it != session_dispatchers_.end() ? it->second : nullptr);
             }
         }
     }
-    for (const auto& sid : sessions) {
+    const json message = notification.to_json();
+    for (auto& [sid, dispatcher] : targets) {
+        if (!dispatcher) {
+            LOG_ERROR("Session not found: ", log_session(sid));
+            continue;
+        }
         try {
-            send_jsonrpc(sid, notification.to_json());
+            deliver_jsonrpc(sid, dispatcher, message);
         } catch (...) {
             // Best-effort delivery; don't fail if one session is broken
         }
@@ -3212,17 +3231,51 @@ void server::send_log(const std::string& session_id, const std::string& level,
 }
 
 void server::broadcast_log(const std::string& level, const std::string& logger, const json& data) {
-    std::vector<std::string> sessions;
+    struct target {
+        std::string session_id;
+        std::shared_ptr<event_dispatcher> dispatcher;
+        int severity; // the session's configured log level, as syslog severity
+    };
+
+    // One locked pass snapshots sessions, their dispatchers and their log
+    // levels; filtering and delivery happen outside the lock, so a stalled
+    // session cannot hold up the others.
+    std::vector<target> targets;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& [sid, initialized] : session_initialized_) {
-            if (initialized) sessions.push_back(sid);
+            if (!initialized) {
+                continue;
+            }
+            target t;
+            t.session_id = sid;
+            auto it = session_dispatchers_.find(sid);
+            t.dispatcher = (it != session_dispatchers_.end()) ? it->second : nullptr;
+            auto lvl = session_log_levels_.find(sid);
+            t.severity = log_level_severity(
+                (lvl != session_log_levels_.end()) ? lvl->second : "warning");
+            targets.push_back(std::move(t));
         }
     }
-    for (const auto& sid : sessions) {
+
+    const int wanted = log_level_severity(level);
+    json params = {{"level", level}, {"logger", logger}, {"data", data}};
+    auto notif = request::create_notification("message");
+    notif.params = params;
+    const json message = notif.to_json();
+
+    for (auto& t : targets) {
+        if (wanted > t.severity) {
+            continue; // Level too verbose for this session
+        }
+        if (!t.dispatcher) {
+            LOG_ERROR("Session not found: ", log_session(t.session_id));
+            continue;
+        }
         try {
-            send_log(sid, level, logger, data);
-        } catch (...) {}
+            deliver_jsonrpc(t.session_id, t.dispatcher, message);
+        } catch (...) {
+        }
     }
 }
 

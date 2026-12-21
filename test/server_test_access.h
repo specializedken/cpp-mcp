@@ -34,6 +34,17 @@ struct server_test_access {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_dispatchers_.at(sid);
     }
+    // Queued-but-unsent events for a session; 0 when the session is gone.
+    static size_t queued_events(server &srv, const std::string &sid) {
+        std::shared_ptr<event_dispatcher> disp;
+        {
+            std::lock_guard<std::mutex> lock(srv.mutex_);
+            auto it = srv.session_dispatchers_.find(sid);
+            if (it == srv.session_dispatchers_.end()) return 0;
+            disp = it->second;
+        }
+        return disp ? disp->queue_size() : 0;
+    }
     // Socket timeout members: written once in the constructor, read-only
     // afterwards, so no lock is needed here.
     static unsigned int read_timeout_sec(server &srv) {

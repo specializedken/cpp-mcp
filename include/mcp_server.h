@@ -225,6 +225,26 @@ public:
 
     // stream 0 is a legacy SSE stream, which is the session itself: a
     // disconnect closes the dispatcher. Any other value is from attach_stream().
+    //
+    // Locking: wait_event() runs in two phases. Phase 1 holds m_ and decides
+    // what to write (a keepalive comment, or exactly one queued event popped
+    // into message_copy). Phase 2 releases m_ and does the socket write. The
+    // mutex never protected the socket — it protects queue_ state — so moving
+    // the writes out of the critical section is safe:
+    //   * Single writer: the chunked content provider runs on one httplib
+    //     worker per connection, so phase 2 is still single-writer per stream.
+    //   * Ordering: queue_ under m_ is the FIFO ordering point. A keepalive is
+    //     only written when the queue was empty at decision time, so events
+    //     enqueued afterwards are written by later wait_event() calls, after
+    //     the keepalive — never reordered, never lost.
+    //   * One-event-per-call: the pop stays under the lock, unchanged.
+    //   * Bounded queue and close_locked() semantics: untouched. The unlocked
+    //     failure paths use the public close() (takes the lock), exactly like
+    //     the event-write failure path below already does.
+    // Why this matters: a stalled peer used to block every send_event() and
+    // broadcast reaching this session while the keepalive write sat inside the
+    // lock. With write_timeout_sec raised above httplib's 5 s default, that
+    // in-lock window grows with the configured timeout.
     bool wait_event(
         httplib::DataSink* sink,
         const std::chrono::milliseconds& timeout = std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS),
@@ -235,7 +255,9 @@ public:
         const bool reconnectable = stream != 0;
         const auto superseded = [&] { return reconnectable && stream != stream_; };
 
+        // Phase 1: decide under the lock what to write.
         std::string message_copy;
+        bool write_keepalive = false;
         {
             std::unique_lock<std::mutex> lk(m_);
 
@@ -292,34 +314,36 @@ public:
             }
 
             if (!result) {
-                // Timeout — send an SSE keepalive comment to detect broken
-                // connections and keep intermediaries from closing the stream.
-                try {
-                    if (!sink->write(":\n\n", 3)) {
-                        if (!reconnectable) {
-                            close_locked();
-                        }
-                        return false;
-                    }
-                } catch (...) {
-                    if (!reconnectable) {
-                        close_locked();
-                    }
-                    return false;
-                }
-                return true;
-            }
-
-            // Pop exactly one event per wait_event call. The chunked content
-            // provider loops, so multiple queued events drain across
-            // successive calls in FIFO order.
-            if (!queue_.empty()) {
+                // Timeout with an empty queue — send an SSE keepalive comment
+                // to detect broken connections and keep intermediaries from
+                // closing the stream. Decided here, written outside the lock.
+                write_keepalive = true;
+            } else if (!queue_.empty()) {
+                // Pop exactly one event per wait_event call. The chunked content
+                // provider loops, so multiple queued events drain across
+                // successive calls in FIFO order.
                 message_copy = std::move(queue_.front());
                 queue_.pop_front();
             } else {
                 // closed_ was the signal; handled above.
                 return true;
             }
+        }
+
+        // Phase 2: write outside the lock (see the locking note above).
+        if (write_keepalive) {
+            bool keepalive_written = false;
+            try {
+                keepalive_written = sink->write(":\n\n", 3);
+            } catch (...) {
+            }
+            if (!keepalive_written) {
+                if (!reconnectable) {
+                    close();
+                }
+                return false;
+            }
+            return true;
         }
 
         bool written = false;
@@ -384,6 +408,13 @@ public:
 
     bool is_closed() const {
         return closed_.load(std::memory_order_acquire);
+    }
+
+    // Queued-but-unsent events. Diagnostics and tests: a stream whose
+    // consumer stalls shows a growing queue here.
+    size_t queue_size() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return queue_.size();
     }
 
     // Sleep for up to `timeout`, returning early if close() is called.
@@ -1147,6 +1178,13 @@ private:
 
     // Send a JSON-RPC message to a client
     void send_jsonrpc(const std::string& session_id, const json& message);
+
+    // Delivery half of send_jsonrpc() with the dispatcher already resolved.
+    // Broadcasts snapshot (session, dispatcher) pairs under mutex_ and call
+    // this outside the lock, so one stalled session cannot hold up the others.
+    void deliver_jsonrpc(const std::string& session_id,
+                         const std::shared_ptr<event_dispatcher>& dispatcher,
+                         const json& message);
     
     // Process a JSON-RPC request
     json process_request(const request& req,
