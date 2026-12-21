@@ -1119,12 +1119,23 @@ private:
     // in a modified copy on every write, so readers never see half-updated
     // state and never block. Registration is rare compared to request
     // handling, so the copy on write costs nothing worth worrying about.
+    // A tool argument mirrored into an HTTP header by an x-mcp-header
+    // annotation: the header name, the chain of "properties" keys leading
+    // to the argument, and its primitive type.
+    struct mirrored_param {
+        std::string header;
+        std::vector<std::string> path;
+        std::string type;
+    };
+
     struct registry {
         std::string name;
         std::string version;
         json capabilities;
         std::string instructions;
         std::map<std::string, std::pair<tool, context_tool_handler>> tools;
+        // Per tool, the arguments its x-mcp-header annotations mirror.
+        std::map<std::string, std::vector<mirrored_param>> tool_headers;
         std::map<std::string, std::shared_ptr<resource>> resources;
         std::vector<resource_template_entry> resource_templates;
         std::map<std::string, std::pair<prompt, context_prompt_handler>> prompts;
@@ -1379,6 +1390,17 @@ private:
     // (missing clientCapabilities, bad clientInfo or logLevel); null json
     // when the _meta is fine.
     json modern_meta_error(const request& req, const json& meta) const;
+
+    // Scans a tool's input schema for x-mcp-header annotations: fills out
+    // and returns "" when every annotation is valid, else a reason.
+    static std::string scan_mirrored_params(const json& schema,
+                                            std::vector<mirrored_param>& out);
+
+    // Checks one mirrored argument of a tools/call against the request's
+    // Mcp-Param-* header; returns "" when they agree, else a reason.
+    static std::string check_mirrored_param(const httplib::Request& req,
+                                            const mirrored_param& param,
+                                            const json& arguments);
 
     // True when a method handler is registered for the method.
     bool has_method_handler(const std::string& method) const;

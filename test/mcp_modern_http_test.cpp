@@ -1145,4 +1145,272 @@ TEST_F(ModernHttpTest, TheCapAppliesToModernCallsInlineAndStreamed) {
     EXPECT_EQ(post(second)->status, 200);
 }
 
+// ---------------------------------------------------------------------------
+// Custom headers from tool parameters (x-mcp-header)
+// ---------------------------------------------------------------------------
+
+class ModernMirrorTest : public ModernHttpTest {
+protected:
+    void register_tools() override {
+        ModernHttpTest::register_tools();
+        tool t;
+        t.name = "mirror";
+        t.description = "mirrored arguments";
+        t.parameters_schema = {
+            {"type", "object"},
+            {"properties",
+             {{"region", {{"type", "string"}, {"x-mcp-header", "Region"}}},
+              {"query", {{"type", "string"}}},
+              {"count", {{"type", "integer"}, {"x-mcp-header", "Count"}}},
+              {"flag", {{"type", "boolean"}, {"x-mcp-header", "Flag"}}},
+              {"opt", {{"type", json::array({"string", "null"})}, {"x-mcp-header", "Opt"}}},
+              {"nested",
+               {{"type", "object"},
+                {"properties", {{"deep", {{"type", "string"}, {"x-mcp-header", "Deep"}}}}}}}}}};
+        srv_->register_tool(t, [this](const json&, const request_context&) -> json {
+            ++mirror_calls_;
+            return json::array({{{"type", "text"}, {"text", "mirrored"}}});
+        });
+    }
+
+    // Posts a mirror call with the given arguments and extra headers.
+    httplib::Result mirror(const json& args,
+                           const std::vector<std::pair<std::string, std::string>>& headers) {
+        json body = call_request("mirror", args);
+        auto h = std_headers(body);
+        for (const auto& kv : headers) h.emplace(kv.first, kv.second);
+        return post(body, h);
+    }
+    std::atomic<int> mirror_calls_{0};
+};
+
+TEST_F(ModernMirrorTest, TheFourScenarioRowsOfTheSpecTable) {
+    start();
+    // Row 1: value provided, header provided and matching.
+    auto ok = mirror({{"region", "us-west1"}}, {{"Mcp-Param-Region", "us-west1"}});
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(ok->status, 200) << ok->body;
+    EXPECT_EQ(mirror_calls_.load(), 1);
+    // Row 1b: value provided, header differs.
+    expect_error(mirror({{"region", "us-west1"}}, {{"Mcp-Param-Region", "eu"}}), 400, -32020);
+    // Row 2: value null, header omitted: fine.
+    EXPECT_EQ(mirror({{"region", nullptr}}, {})->status, 200);
+    // Row 3: not in arguments, header omitted: fine.
+    EXPECT_EQ(mirror(json::object(), {})->status, 200);
+    // Row 4: header omitted but the value is in the body: rejected.
+    expect_error(mirror({{"region", "us-west1"}}, {}), 400, -32020);
+    // Header with no body value, or a null one: rejected.
+    expect_error(mirror(json::object(), {{"Mcp-Param-Region", "x"}}), 400, -32020);
+    expect_error(mirror({{"region", nullptr}}, {{"Mcp-Param-Region", "x"}}), 400, -32020);
+    // (the null string argument fails the tool's own validation first)
+    EXPECT_EQ(mirror_calls_.load(), 2);
+}
+
+TEST_F(ModernMirrorTest, NamesAreCaseInsensitiveValuesAreNot) {
+    start();
+    EXPECT_EQ(mirror({{"region", "us"}}, {{"mcp-param-region", "us"}})->status, 200);
+    EXPECT_EQ(mirror({{"region", "us"}}, {{"MCP-PARAM-REGION", "us"}})->status, 200);
+    expect_error(mirror({{"region", "us"}}, {{"Mcp-Param-Region", "US"}}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, IntegersCompareNumerically) {
+    start();
+    EXPECT_EQ(mirror({{"count", 42}}, {{"Mcp-Param-Count", "42"}})->status, 200);
+    EXPECT_EQ(mirror({{"count", 42}}, {{"Mcp-Param-Count", "42.0"}})->status, 200);
+    EXPECT_EQ(mirror({{"count", -7}}, {{"Mcp-Param-Count", "-7"}})->status, 200);
+    EXPECT_EQ(mirror({{"count", 0}}, {{"Mcp-Param-Count", "0"}})->status, 200);
+    expect_error(mirror({{"count", 42}}, {{"Mcp-Param-Count", "42.5"}}), 400, -32020);
+    expect_error(mirror({{"count", 42}}, {{"Mcp-Param-Count", "43"}}), 400, -32020);
+    expect_error(mirror({{"count", 42}}, {{"Mcp-Param-Count", "forty"}}), 400, -32020);
+    expect_error(mirror({{"count", 42}}, {{"Mcp-Param-Count", ""}}), 400, -32020);
+    // The safe range of JavaScript integers.
+    EXPECT_EQ(mirror({{"count", 9007199254740991LL}},
+                     {{"Mcp-Param-Count", "9007199254740991"}})->status, 200);
+    expect_error(mirror({{"count", 9007199254740993LL}},
+                        {{"Mcp-Param-Count", "9007199254740993"}}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, BooleansAreLowercaseTrueAndFalse) {
+    start();
+    EXPECT_EQ(mirror({{"flag", true}}, {{"Mcp-Param-Flag", "true"}})->status, 200);
+    EXPECT_EQ(mirror({{"flag", false}}, {{"Mcp-Param-Flag", "false"}})->status, 200);
+    expect_error(mirror({{"flag", true}}, {{"Mcp-Param-Flag", "True"}}), 400, -32020);
+    expect_error(mirror({{"flag", true}}, {{"Mcp-Param-Flag", "false"}}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, NullableTypeTakesTheNullRow) {
+    start();
+    EXPECT_EQ(mirror({{"opt", nullptr}}, {})->status, 200);
+    EXPECT_EQ(mirror({{"opt", "v"}}, {{"Mcp-Param-Opt", "v"}})->status, 200);
+    expect_error(mirror({{"opt", "v"}}, {}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, NestedPropertiesAreMirrored) {
+    start();
+    EXPECT_EQ(mirror({{"nested", {{"deep", "x"}}}}, {{"Mcp-Param-Deep", "x"}})->status, 200);
+    expect_error(mirror({{"nested", {{"deep", "x"}}}}, {}), 400, -32020);
+    expect_error(mirror({{"nested", {{"deep", "x"}}}}, {{"Mcp-Param-Deep", "y"}}), 400, -32020);
+    EXPECT_EQ(mirror({{"nested", json::object()}}, {})->status, 200);
+}
+
+TEST_F(ModernMirrorTest, Base64CarriesWhatCannotBePlain) {
+    start();
+    // "Hello, 世界", " padded ", "line1\nline2" and a sentinel-looking value.
+    EXPECT_EQ(mirror({{"region", "Hello, \xe4\xb8\x96\xe7\x95\x8c"}},
+                     {{"Mcp-Param-Region", "=?base64?SGVsbG8sIOS4lueVjA==?="}})->status, 200);
+    EXPECT_EQ(mirror({{"region", " padded "}},
+                     {{"Mcp-Param-Region", "=?base64?IHBhZGRlZCA=?="}})->status, 200);
+    EXPECT_EQ(mirror({{"region", "line1\nline2"}},
+                     {{"Mcp-Param-Region", "=?base64?bGluZTEKbGluZTI=?="}})->status, 200);
+    EXPECT_EQ(mirror({{"region", "=?base64?literal?="}},
+                     {{"Mcp-Param-Region", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="}})->status, 200);
+    // The encoded form decodes to something else.
+    expect_error(mirror({{"region", "us"}},
+                        {{"Mcp-Param-Region", "=?base64?SGVsbG8sIOS4lueVjA==?="}}), 400, -32020);
+    // Broken Base64, wrong marker case.
+    expect_error(mirror({{"region", "us"}}, {{"Mcp-Param-Region", "=?base64?@@@@?="}}), 400, -32020);
+    expect_error(mirror({{"region", "us"}}, {{"Mcp-Param-Region", "=?Base64?dXM=?="}}), 400, -32020);
+    // A non-ASCII byte sent plain is invalid; a plain value that is not Base64
+    // but starts like one is simply plain.
+    expect_error(mirror({{"region", "h\xc3\xa9"}}, {{"Mcp-Param-Region", "h\xc3\xa9"}}), 400, -32020);
+}
+
+#ifndef _WIN32
+TEST_F(ModernMirrorTest, ControlCharactersInAMirroredHeaderAreRejected) {
+    start();
+    json body = call_request("mirror", {{"region", "us"}});
+    for (const std::string bad : {std::string("us\x01x"), std::string("us\x7f"),
+                                  std::string("a\x00" "b", 3)}) {
+        raw_conn c;
+        ASSERT_TRUE(c.open(port_));
+        std::vector<std::string> lines = {
+            "Content-Type: application/json", "Accept: application/json, text/event-stream",
+            "MCP-Protocol-Version: 2026-07-28", "Mcp-Method: tools/call", "Mcp-Name: mirror",
+            "Mcp-Param-Region: " + bad};
+        ASSERT_TRUE(c.send(raw_post(port_, lines, body.dump())));
+        const std::string out = c.read_until(std::chrono::seconds(5),
+            [](const std::string& b) { return b.find("\r\n\r\n") != std::string::npos &&
+                                              b.find('}') != std::string::npos; });
+        // Either httplib refuses the header line outright, or the server
+        // answers -32020: the call never ran.
+        const int status = raw_status(out);
+        EXPECT_TRUE(status == 400) << out;
+    }
+    EXPECT_EQ(mirror_calls_.load(), 0);
+}
+#endif
+
+TEST_F(ModernMirrorTest, PercentSequencesStayRawAndAreCompared) {
+    start();
+    // The header is compared as sent: "%41" is not "A", and a literal
+    // "100%25" matches a body of "100%25".
+    expect_error(mirror({{"region", "A"}}, {{"Mcp-Param-Region", "%41"}}), 400, -32020);
+    EXPECT_EQ(mirror({{"region", "100%25"}}, {{"Mcp-Param-Region", "100%25"}})->status, 200);
+    expect_error(mirror({{"region", "100%"}}, {{"Mcp-Param-Region", "100%25"}}), 400, -32020);
+    // %0d%0a stays a literal "%0d%0a", never a CRLF.
+    expect_error(mirror({{"region", "a\r\nb"}}, {{"Mcp-Param-Region", "a%0d%0ab"}}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, UnrecognizedParamHeadersAreIgnoredAndDuplicatesRejected) {
+    start();
+    EXPECT_EQ(mirror({{"query", "select"}}, {{"Mcp-Param-Query", "whatever"}})->status, 200);
+    EXPECT_EQ(mirror(json::object(), {{"Mcp-Param-Nothing", "x"}})->status, 200)
+        << "unrecognized headers are not our business";
+    expect_error(mirror({{"region", "us"}},
+                        {{"Mcp-Param-Region", "us"}, {"Mcp-Param-Region", "us"}}), 400, -32020);
+}
+
+TEST_F(ModernMirrorTest, UnknownToolIsLeftToTheHandler) {
+    start();
+    json body = call_request("nosuchtool", {{"region", "us"}});
+    auto res = post(body);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+}
+
+class ModernRegistrationTest : public ModernHttpTest {
+protected:
+    void SetUp() override { start(); }
+    json try_schema(const json& schema, bool expect_ok, const std::string& name = "t") {
+        tool t;
+        t.name = name;
+        t.description = "d";
+        t.parameters_schema = schema;
+        const auto handler = [](const json&, const request_context&) -> json {
+            return json::array();
+        };
+        if (expect_ok) {
+            EXPECT_NO_THROW(srv_->register_tool(t, context_tool_handler(handler))) << schema.dump();
+        } else {
+            EXPECT_THROW(srv_->register_tool(t, context_tool_handler(handler)), std::invalid_argument)
+                << schema.dump();
+        }
+        return t.parameters_schema;
+    }
+    static json obj(const json& props) { return {{"type", "object"}, {"properties", props}}; }
+    size_t tool_count() {
+        json r = body_of(post(modern_request("tools/list", json::object())))["result"];
+        return r["tools"].size();
+    }
+};
+
+TEST_F(ModernRegistrationTest, InvalidAnnotationsAreRefusedAndLeaveNothingBehind) {
+    const size_t before = tool_count();
+    const json s = {{"type", "string"}};
+    auto with = [&](const json& h, const std::string& type = "string") {
+        return obj({{"a", {{"type", type}, {"x-mcp-header", h}}}});
+    };
+    try_schema(with(""), false, "t1");
+    try_schema(with("has space"), false, "t2");
+    try_schema(with("co:lon"), false, "t3");
+    try_schema(with("cr\r"), false, "t4");
+    try_schema(with("lf\n"), false, "t5");
+    try_schema(with(7), false, "t6");
+    try_schema(with("N", "number"), false, "t7");
+    try_schema(with("N", "array"), false, "t8");
+    try_schema(obj({{"a", {{"x-mcp-header", "N"}}}}), false, "t9");
+    try_schema(obj({{"a", {{"type", json::array({"string", "integer"})}, {"x-mcp-header", "N"}}}}),
+               false, "t10");
+    try_schema(obj({{"a", {{"type", json::array({"null"})}, {"x-mcp-header", "N"}}}}), false, "t11");
+    // duplicates, case-insensitive
+    try_schema(obj({{"a", {{"type", "string"}, {"x-mcp-header", "Same"}}},
+                    {"b", {{"type", "string"}, {"x-mcp-header", "SAME"}}}}), false, "t12");
+    // unreachable positions
+    try_schema(obj({{"a", {{"type", "array"},
+                           {"items", {{"type", "string"}, {"x-mcp-header", "N"}}}}}}), false, "t13");
+    try_schema({{"type", "object"},
+                {"oneOf", json::array({{{"properties", {{"a", {{"type", "string"}, {"x-mcp-header", "N"}}}}}}})}},
+               false, "t14");
+    try_schema({{"type", "object"},
+                {"allOf", json::array({{{"properties", {{"a", {{"type", "string"}, {"x-mcp-header", "N"}}}}}}})}},
+               false, "t15");
+    try_schema({{"type", "object"},
+                {"if", {{"properties", {{"a", {{"type", "string"}, {"x-mcp-header", "N"}}}}}}}},
+               false, "t16");
+    try_schema({{"type", "object"},
+                {"properties", {{"a", {{"$ref", "#/$defs/x"}}}}},
+                {"$defs", {{"x", {{"type", "string"}, {"x-mcp-header", "N"}}}}}},
+               false, "t17");
+    try_schema({{"type", "object"}, {"x-mcp-header", "Root"}}, false, "t18");
+    try_schema(obj({{"a", {{"type", "object"},
+                           {"additionalProperties", {{"type", "string"}, {"x-mcp-header", "N"}}}}}}),
+               false, "t19");
+    EXPECT_EQ(tool_count(), before) << "a refused tool must not appear";
+}
+
+TEST_F(ModernRegistrationTest, ValidAnnotationsAreAccepted) {
+    try_schema(obj({{"a", {{"type", "string"}, {"x-mcp-header", "A"}}},
+                    {"b", {{"type", "integer"}, {"x-mcp-header", "B-b_1.2"}}},
+                    {"c", {{"type", "boolean"}, {"x-mcp-header", "C"}}},
+                    {"d", {{"type", json::array({"string", "null"})}, {"x-mcp-header", "D"}}},
+                    {"e", {{"type", "object"},
+                           {"properties", {{"f", {{"type", "string"}, {"x-mcp-header", "F"}}}}}}}}),
+               true, "ok1");
+    // data that merely mentions the key, and a property of that name, are not annotations
+    try_schema(obj({{"x-mcp-header", {{"type", "string"}}},
+                    {"k", {{"type", "string"}, {"default", {{"x-mcp-header", "nope"}}},
+                           {"enum", json::array({"a"})}}}}),
+               true, "ok2");
+}
+
 }  // namespace

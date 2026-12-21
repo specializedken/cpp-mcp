@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <iomanip>
 #include <random>
@@ -210,6 +211,76 @@ int modern_status_for(const mcp::json& result) {
         }
     }
     return 200;
+}
+
+// A header name token character (RFC 9110 5.6.2).
+bool is_tchar(char c) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) != 0 || c == '!' || c == '#' || c == '$' || c == '%' ||
+           c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+           c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+}
+
+constexpr double kMaxSafeInteger = 9007199254740991.0;  // 2^53 - 1
+
+// The primitive type an x-mcp-header parameter declares: a single string
+// type, or an array holding exactly one allowed type besides "null".
+std::string mirrored_type_of(const mcp::json& property) {
+    if (!property.contains("type")) {
+        return "";
+    }
+    const mcp::json& type = property["type"];
+    const auto allowed = [](const std::string& t) {
+        return t == "string" || t == "integer" || t == "boolean";
+    };
+    if (type.is_string()) {
+        return allowed(type.get<std::string>()) ? type.get<std::string>() : "";
+    }
+    if (type.is_array()) {
+        std::string found;
+        for (const auto& member : type) {
+            if (!member.is_string()) {
+                return "";
+            }
+            const std::string t = member.get<std::string>();
+            if (t == "null") {
+                continue;
+            }
+            if (!allowed(t) || !found.empty()) {
+                return "";
+            }
+            found = t;
+        }
+        return found;
+    }
+    return "";
+}
+
+// Parses a header's integer text: an optional minus, digits, an optional
+// fraction and exponent, finite. "42.0" is the number 42.
+bool parse_header_number(const std::string& text, double& value) {
+    size_t i = 0;
+    if (i < text.size() && text[i] == '-') ++i;
+    const size_t int_start = i;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) ++i;
+    if (i == int_start) return false;
+    if (i < text.size() && text[i] == '.') {
+        ++i;
+        const size_t frac_start = i;
+        while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) ++i;
+        if (i == frac_start) return false;
+    }
+    if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+        ++i;
+        if (i < text.size() && (text[i] == '+' || text[i] == '-')) ++i;
+        const size_t exp_start = i;
+        while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) ++i;
+        if (i == exp_start) return false;
+    }
+    if (i != text.size()) return false;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc() && result.ptr == text.data() + text.size() &&
+           std::isfinite(value);
 }
 
 // Releases a concurrent-call slot when it goes out of scope, so every exit
@@ -1827,9 +1898,22 @@ void server::register_tool(const tool& tool, tool_handler handler) {
 }
 
 void server::register_tool(const tool& tool, context_tool_handler handler) {
+    // x-mcp-header annotations are checked before anything is stored, so a
+    // bad one leaves the registry exactly as it was.
+    std::vector<mirrored_param> mirrored;
+    const std::string schema_error = scan_mirrored_params(tool.parameters_schema, mirrored);
+    if (!schema_error.empty()) {
+        throw std::invalid_argument("tool '" + tool.name + "': " + schema_error);
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->tools[tool.name] = std::make_pair(tool, std::move(handler));
+    if (mirrored.empty()) {
+        next->tool_headers.erase(tool.name);
+    } else {
+        next->tool_headers[tool.name] = std::move(mirrored);
+    }
     registry_ = std::move(next);
     
     // Register methods for tool listing and calling
@@ -3059,6 +3143,180 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
     res.set_content(wire(result), "application/json");
 }
 
+namespace {
+
+// Walks a schema for x-mcp-header annotations. Only a chain of "properties"
+// keys from the root keeps a property statically reachable; every other
+// subschema position (items, composition, conditionals, definitions, ...)
+// is scanned with reachable = false, where an annotation is invalid. Data
+// keywords (enum, const, default, examples) are never scanned.
+bool scan_schema_node(const mcp::json& node, bool reachable,
+                      std::vector<std::string>& path, int depth,
+                      std::vector<std::string>& names,
+                      std::vector<std::tuple<std::string, std::vector<std::string>, std::string>>& found,
+                      std::string& error) {
+    if (!node.is_object()) {
+        return true;
+    }
+    if (depth > 64) {
+        error = "x-mcp-header: schema is nested too deeply";
+        return false;
+    }
+    for (auto it = node.begin(); it != node.end(); ++it) {
+        const std::string& key = it.key();
+        const mcp::json& value = it.value();
+        if (key == "x-mcp-header") {
+            if (!reachable || path.empty()) {
+                error = "x-mcp-header is only allowed on properties reachable through "
+                        "'properties' chains from the schema root";
+                return false;
+            }
+            if (!value.is_string() || value.get<std::string>().empty()) {
+                error = "x-mcp-header must be a non-empty string";
+                return false;
+            }
+            const std::string name = value.get<std::string>();
+            for (const char c : name) {
+                if (!is_tchar(c)) {
+                    error = "x-mcp-header name '" + log_safe(name) +
+                            "' is not a valid header token";
+                    return false;
+                }
+            }
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (std::find(names.begin(), names.end(), lower) != names.end()) {
+                error = "x-mcp-header name '" + log_safe(name) +
+                        "' is used more than once (names compare case-insensitively)";
+                return false;
+            }
+            const std::string type = mirrored_type_of(node);
+            if (type.empty()) {
+                error = "x-mcp-header '" + log_safe(name) +
+                        "' needs a property of type string, integer or boolean";
+                return false;
+            }
+            names.push_back(lower);
+            found.emplace_back("Mcp-Param-" + name, path, type);
+        } else if (key == "properties") {
+            if (value.is_object()) {
+                for (auto p = value.begin(); p != value.end(); ++p) {
+                    if (reachable) path.push_back(p.key());
+                    const bool ok = scan_schema_node(p.value(), reachable, path, depth + 1,
+                                                     names, found, error);
+                    if (reachable) path.pop_back();
+                    if (!ok) return false;
+                }
+            }
+        } else if (key == "patternProperties" || key == "$defs" || key == "definitions" ||
+                   key == "dependentSchemas") {
+            if (value.is_object()) {
+                for (auto p = value.begin(); p != value.end(); ++p) {
+                    if (!scan_schema_node(p.value(), false, path, depth + 1, names, found, error))
+                        return false;
+                }
+            }
+        } else if (key == "items" || key == "additionalProperties" || key == "not" ||
+                   key == "if" || key == "then" || key == "else" || key == "contains" ||
+                   key == "propertyNames" || key == "unevaluatedItems" ||
+                   key == "unevaluatedProperties" || key == "allOf" || key == "anyOf" ||
+                   key == "oneOf" || key == "prefixItems") {
+            if (value.is_array()) {
+                for (const auto& sub : value) {
+                    if (!scan_schema_node(sub, false, path, depth + 1, names, found, error))
+                        return false;
+                }
+            } else if (!scan_schema_node(value, false, path, depth + 1, names, found, error)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+std::string server::scan_mirrored_params(const json& schema,
+                                         std::vector<mirrored_param>& out) {
+    out.clear();
+    std::vector<std::string> path;
+    std::vector<std::string> names;
+    std::vector<std::tuple<std::string, std::vector<std::string>, std::string>> found;
+    std::string error;
+    if (!scan_schema_node(schema, true, path, 0, names, found, error)) {
+        return error;
+    }
+    for (auto& f : found) {
+        out.push_back({std::get<0>(f), std::get<1>(f), std::get<2>(f)});
+    }
+    return "";
+}
+
+std::string server::check_mirrored_param(const httplib::Request& req,
+                                         const mirrored_param& param,
+                                         const json& arguments) {
+    // The argument at the exact chain of properties keys; null counts as absent.
+    const json* node = &arguments;
+    for (const auto& key : param.path) {
+        if (!node->is_object() || !node->contains(key)) {
+            node = nullptr;
+            break;
+        }
+        node = &(*node)[key];
+    }
+    if (node != nullptr && node->is_null()) {
+        node = nullptr;
+    }
+
+    if (req.get_header_value_count(param.header) > 1) {
+        return param.header + " appears more than once";
+    }
+    const bool has_header = req.has_header(param.header);
+    if (node == nullptr) {
+        if (has_header) {
+            return param.header + " is present but the argument has no value";
+        }
+        return "";
+    }
+    if (!has_header) {
+        return param.header + " header is required";
+    }
+
+    std::string candidate, reason;
+    if (!decode_mirrored_header(req.get_header_value(param.header), candidate, reason)) {
+        return param.header + " has " + reason;
+    }
+    const std::string mismatch = param.header + " does not match the argument";
+
+    if (node->is_string()) {
+        return candidate == node->get<std::string>() ? "" : mismatch;
+    }
+    if (node->is_boolean()) {
+        return candidate == (node->get<bool>() ? "true" : "false") ? "" : mismatch;
+    }
+    if (node->is_number()) {
+        double body_value = node->get<double>();
+        if (!node->is_number_integer() && !node->is_number_unsigned() &&
+            std::floor(body_value) != body_value) {
+            return param.header + ": a non-integral number cannot be mirrored";
+        }
+        double header_value = 0;
+        if (std::fabs(body_value) > kMaxSafeInteger) {
+            return param.header + ": the integer is outside the safe range";
+        }
+        if (!parse_header_number(candidate, header_value)) {
+            return param.header + " is not a number";
+        }
+        if (std::fabs(header_value) > kMaxSafeInteger) {
+            return param.header + ": the integer is outside the safe range";
+        }
+        return header_value == body_value ? "" : mismatch;
+    }
+    return param.header + ": a value of this type cannot be mirrored";
+}
+
 // The 2026-07-28 POST path. Stateless: Mcp-Session-Id is never read, nothing
 // session-keyed is created, and the per-request bookkeeping lives under a key
 // unique to this POST. Every header or _meta refusal is a plain JSON body with
@@ -3221,6 +3479,25 @@ void server::post_modern(const httplib::Request& req, httplib::Response& res,
             res.status = 400;
             res.set_content(wire(meta_error), "application/json");
             return;
+        }
+    }
+
+    // Mcp-Param-*: the arguments a tool's x-mcp-header annotations mirror.
+    if (mcp_req.method == "tools/call" && mcp_req.params.is_object() &&
+        mcp_req.params.contains("name") && mcp_req.params["name"].is_string()) {
+        const auto reg = snapshot();
+        const auto mirrored = reg->tool_headers.find(mcp_req.params["name"].get<std::string>());
+        if (mirrored != reg->tool_headers.end()) {
+            static const json no_arguments = json::object();
+            const json& arguments = mcp_req.params.contains("arguments")
+                                        ? mcp_req.params["arguments"] : no_arguments;
+            for (const auto& param : mirrored->second) {
+                const std::string problem = check_mirrored_param(req, param, arguments);
+                if (!problem.empty()) {
+                    mismatch(log_safe(problem));
+                    return;
+                }
+            }
         }
     }
 
