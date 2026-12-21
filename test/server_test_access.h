@@ -85,6 +85,11 @@ struct server_test_access {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_dispatchers_.size();
     }
+    // The concurrent-call cap counter: how many calls are admitted right
+    // now. Atomic, so no lock needed.
+    static size_t active_call_slots(server &srv) {
+        return srv.concurrent_calls_.load();
+    }
 };
 } // namespace mcp
 

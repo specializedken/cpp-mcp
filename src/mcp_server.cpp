@@ -65,6 +65,15 @@ std::string wire(const mcp::json& message) {
     return message.dump(-1, ' ', false, mcp::json::error_handler_t::replace);
 }
 
+// One SSE frame for a JSON-RPC message: the framing every stream sink uses
+// for notifications and responses — the session dispatcher's queue, a
+// streamed POST reply's queue.
+std::string sse_frame(const mcp::json& message) {
+    std::stringstream ss;
+    ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
+    return ss.str();
+}
+
 // Methods that count against the concurrent-call cap: the ones that can run
 // long enough to occupy a worker. Everything else (tools/list, ping,
 // prompts/list, resources/list, notifications, ...) is cheap and never capped.
@@ -1205,6 +1214,27 @@ void server::stop_impl() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
+    }
+    // Close every streamed-reply route before anything joins: the sweep
+    // moves the whole table out under the routing lock, then closes each
+    // stream outside both locks, so providers wake at once and no route can
+    // appear after it (registration reads running_ under the same lock, and
+    // the store above precedes this one — both orders of the race are
+    // closed: a registration that landed before the sweep gets its stream
+    // closed here, one that comes after sees running_ false and is refused).
+    {
+        std::map<std::string, std::map<std::string, std::shared_ptr<event_dispatcher>>> routes;
+        {
+            std::lock_guard<std::mutex> lk(stream_routes_mutex_);
+            routes.swap(stream_routes_);
+        }
+        for (auto& session_routes : routes) {
+            for (auto& entry : session_routes.second) {
+                // The same stream can sit under two keys (token and id);
+                // close() is idempotent, so no dedup needed.
+                entry.second->close();
+            }
+        }
     }
     // A stdio reader parked in poll would otherwise outlive this shutdown
     // and touch freed state. Signal it and wait for the transport to be
@@ -2704,6 +2734,15 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         return;
     }
 
+    // A request carrying a progress token in params._meta gets a streamed
+    // reply instead of inline JSON — but only when the client accepts
+    // text/event-stream (a server may not push a stream nobody asked for).
+    // Every refusal happens before any byte of the stream starts.
+    if (wants_streamed_reply(mcp_req, req.get_header_value("Accept"))) {
+        dispatch_streamed_call(mcp_req, session_id, req.remote_addr, body, res);
+        return;
+    }
+
     // Non-initialize request with an id: process synchronously and return inline JSON.
     // Capped methods take a concurrency slot first; a call over the cap is
     // refused immediately instead of parking a worker for its whole run. The
@@ -2722,6 +2761,225 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     json result = process_request(mcp_req, session_id, req.remote_addr);
     res.set_header("Content-Type", "application/json");
     res.set_content(wire(result), "application/json");
+}
+
+// The single decision point for the streamed-reply trigger: a request whose
+// params._meta carries a progressToken gets a text/event-stream reply — but
+// only when the client's Accept header accepts that media type. A server may
+// not push a stream nobody asked for: with require_accept_header turned off,
+// a client sending Accept: application/json alone (or no Accept at all) must
+// keep getting inline JSON. The acceptance rules are the P02 gate's own
+// (exact match, */*, type/* wildcards, q=0 rejects). The modern logLevel
+// trigger lands here when stage 8 arrives; nothing else needs to change then.
+bool server::wants_streamed_reply(const request& req, const std::string& accept) const {
+    if (!accept_header_offers(accept, "text/event-stream")) {
+        return false;
+    }
+    if (!req.params.is_object()) {
+        return false;
+    }
+    if (!req.params.contains("_meta") || !req.params["_meta"].is_object()) {
+        return false;
+    }
+    const json& meta = req.params["_meta"];
+    return meta.contains("progressToken") && !meta["progressToken"].is_null();
+}
+
+server::stream_route_result server::register_stream_route(
+    const std::string& session_id, const std::string& token_key,
+    const std::string& id_key, const std::shared_ptr<event_dispatcher>& stream) {
+    std::lock_guard<std::mutex> lk(stream_routes_mutex_);
+    // Refuse while stopping: the sweep in stop_impl() has already run or is
+    // about to, and a route registered after it would never be closed by
+    // it. Reading running_ here is what closes the stop race: stop_impl()
+    // stores running_ = false before taking this lock, so a registration
+    // that acquires the lock after the sweep necessarily sees false.
+    if (!running_) {
+        return stream_route_result::stopping;
+    }
+    auto& routes = stream_routes_[session_id];
+    if (routes.count(token_key) != 0) {
+        // A second streamed request with a token already in flight must not
+        // steal or share the route.
+        return stream_route_result::duplicate_token;
+    }
+    routes[token_key] = stream;
+    // First request with this id keeps the log route; a colliding id is
+    // refused by process_request's duplicate check anyway.
+    routes.emplace(id_key, stream);
+    return stream_route_result::ok;
+}
+
+void server::unregister_stream_route(
+    const std::string& session_id, const std::string& token_key,
+    const std::string& id_key, const std::shared_ptr<event_dispatcher>& stream) {
+    std::lock_guard<std::mutex> lk(stream_routes_mutex_);
+    auto session = stream_routes_.find(session_id);
+    if (session == stream_routes_.end()) {
+        return;
+    }
+    session->second.erase(token_key);
+    // Only the owner of the id key removes it: a colliding request keeps
+    // the route of the request that claimed it first.
+    auto id_it = session->second.find(id_key);
+    if (id_it != session->second.end() && id_it->second == stream) {
+        session->second.erase(id_it);
+    }
+    if (session->second.empty()) {
+        stream_routes_.erase(session);
+    }
+}
+
+std::shared_ptr<event_dispatcher> server::find_stream_route(
+    const std::string& session_id, const std::string& key) const {
+    std::lock_guard<std::mutex> lk(stream_routes_mutex_);
+    auto session = stream_routes_.find(session_id);
+    if (session == stream_routes_.end()) {
+        return nullptr;
+    }
+    auto it = session->second.find(key);
+    return it != session->second.end() ? it->second : nullptr;
+}
+
+void server::dispatch_streamed_call(const request& mcp_req,
+                                    const std::string& session_id,
+                                    const std::string& remote_addr,
+                                    const json& body,
+                                    httplib::Response& res) {
+    // Cap first: a call over the cap is refused before any stream byte,
+    // exactly like the inline path's 503. The worker takes the slot directly
+    // and holds no guard on its stack: the pool task below owns the slot
+    // for the whole run — including for calls whose client has already gone
+    // — and the task must stay copy-constructible (thread_pool::enqueue
+    // binds it into a std::function). Every refusal below releases the slot
+    // by hand, the same fetch_sub the guard's destructor does.
+    bool slot_held = false;
+    if (is_capped_call_method(mcp_req.method) && max_concurrent_calls_ > 0) {
+        if (!try_acquire_call_slot()) {
+            res.set_header("Retry-After", "1");
+            set_jsonrpc_error(res, 503, request_id_or_null(body),
+                              error_code::internal_error, "Server busy");
+            return;
+        }
+        slot_held = true;
+    }
+
+    // Route keys: "t:" + token for progress notifications, "i:" + request id
+    // for context logs. wants_streamed_reply() already validated the token.
+    std::string token_key = "t:";
+    if (mcp_req.params.contains("_meta") && mcp_req.params["_meta"].contains("progressToken")) {
+        token_key += mcp_req.params["_meta"]["progressToken"].dump();
+    }
+    const std::string id_key = "i:" + mcp_req.id.dump();
+
+    auto stream = std::make_shared<event_dispatcher>();
+    switch (register_stream_route(session_id, token_key, id_key, stream)) {
+    case stream_route_result::stopping:
+        // The server is going down: plain cap-shaped 503, no stream starts.
+        if (slot_held) {
+            concurrent_calls_.fetch_sub(1, std::memory_order_release);
+        }
+        res.set_header("Retry-After", "1");
+        set_jsonrpc_error(res, 503, request_id_or_null(body),
+                          error_code::internal_error, "Server busy");
+        return;
+    case stream_route_result::duplicate_token:
+        // Refused before any stream byte, keeping the request id.
+        if (slot_held) {
+            concurrent_calls_.fetch_sub(1, std::memory_order_release);
+        }
+        set_jsonrpc_error(res, 400, request_id_or_null(body),
+                          error_code::invalid_params, "progressToken already in use");
+        return;
+    case stream_route_result::ok:
+        break;
+    }
+
+    try {
+        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, stream,
+                              token_key, id_key, slot_held] {
+            // The worker admitted this call and handed the slot over: the
+            // guard gives it back on every exit path below.
+            std::optional<call_slot_guard> call_slot;
+            if (slot_held) {
+                call_slot.emplace(concurrent_calls_);
+            }
+            // The route dies with the task: every exit path unregisters.
+            struct route_cleaner {
+                server& self;
+                std::string session_id;
+                std::string token_key;
+                std::string id_key;
+                std::shared_ptr<event_dispatcher> stream;
+                ~route_cleaner() {
+                    self.unregister_stream_route(session_id, token_key, id_key, stream);
+                }
+            } cleaner{*this, session_id, token_key, id_key, stream};
+
+            // process_request never throws (it catches everything into a
+            // JSON-RPC error), so there is always a result to hand to the
+            // stream — even when the server stopped mid-call: the handler
+            // saw is_cancelled(), and the finish below is a no-op on the
+            // closed stream.
+            json result = process_request(mcp_req, session_id, remote_addr);
+
+            // The final response is the last event and ends the stream.
+            // finish() pushes it past the queue bound in one locked step,
+            // so it is never dropped even when progress flooded the queue.
+            stream->finish(sse_frame(result));
+        });
+    } catch (const std::exception& e) {
+        // Pool stopped or queue full: nothing runs, so unwind everything.
+        LOG_WARNING("Failed to dispatch streamed call: ", log_safe(e.what()));
+        unregister_stream_route(session_id, token_key, id_key, stream);
+        if (slot_held) {
+            concurrent_calls_.fetch_sub(1, std::memory_order_release);
+        }
+        res.set_header("Retry-After", "1");
+        set_jsonrpc_error(res, 503, request_id_or_null(body),
+                          error_code::internal_error, "Server busy");
+        return;
+    }
+
+    // Headers mirror the JSON reply exactly (no Mcp-Session-Id: the session
+    // was handed to the client at initialize) plus the stream ones.
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [this, session_id, stream](size_t, httplib::DataSink& sink) {
+            // Drain the request's queue until the final response went out,
+            // the peer is gone, or the server is stopping. wait_event()
+            // returns false on all of those; is_finished() tells the clean
+            // end apart.
+            while (true) {
+                if (!running_) {
+                    // Defense in depth: the stop sweep closes every
+                    // registered stream, so this only matters for a race.
+                    stream->close();
+                    return false;
+                }
+                const bool more = stream->wait_event(
+                    &sink, std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS), 0);
+                if (!more) {
+                    break;
+                }
+            }
+            if (stream->is_finished() && !stream->is_closed()) {
+                // Clean end: the final response was written and the queue
+                // drained. sink.done() emits the chunked terminator so the
+                // client sees the stream end instead of a reset.
+                try {
+                    sink.done();
+                } catch (...) {
+                }
+                return true;
+            }
+            // Abnormal end (peer gone, dispatcher closed, stopping): the
+            // handler's result, whenever it comes, is dropped.
+            return false;
+        });
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
@@ -3220,9 +3478,7 @@ void server::deliver_jsonrpc(const std::string& session_id,
     }
 
     // Send message
-    std::stringstream ss;
-    ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
-    bool result = dispatcher->send_event(ss.str());
+    bool result = dispatcher->send_event(sse_frame(message));
 
     if (!result) {
         LOG_ERROR("Failed to send message to session: ", log_session(session_id));
@@ -3274,16 +3530,19 @@ static int log_level_severity(const std::string& level) {
     return 4; // default to warning
 }
 
-void server::send_log(const std::string& session_id, const std::string& level,
-                      const std::string& logger, const json& data) {
-    // Check if session accepts this log level
+bool server::log_level_allowed(const std::string& session_id, const std::string& level) const {
     std::string session_level;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = session_log_levels_.find(session_id);
         session_level = (it != session_log_levels_.end()) ? it->second : "warning";
     }
-    if (log_level_severity(level) > log_level_severity(session_level)) {
+    return log_level_severity(level) <= log_level_severity(session_level);
+}
+
+void server::send_log(const std::string& session_id, const std::string& level,
+                      const std::string& logger, const json& data) {
+    if (!log_level_allowed(session_id, level)) {
         return; // Level too verbose for this session
     }
 
@@ -3367,8 +3626,21 @@ void server::send_progress(const std::string& session_id, const json& progress_t
     }
     auto notif = request::create_notification("progress");
     notif.params = params;
-    // Fix the method — create_notification prepends "notifications/"
-    send_jsonrpc(session_id, notif.to_json());
+    const json message_json = notif.to_json();
+
+    // A streamed request's progress rides its POST reply stream, not the
+    // session's GET stream. A token with no live route (the request already
+    // finished, or it never streamed) keeps today's behaviour: the session
+    // stream.
+    auto stream = find_stream_route(session_id, "t:" + progress_token.dump());
+    if (stream) {
+        // No fallback on write failure: the event is dropped, like every
+        // other overflow on a dispatcher queue. Falling back to the session
+        // stream would duplicate or reorder it.
+        stream->send_event(sse_frame(message_json));
+        return;
+    }
+    send_jsonrpc(session_id, message_json);
 }
 
 bool server::is_cancelled(const json& request_id, const std::string& session_id) const {
@@ -3388,6 +3660,22 @@ bool server::is_cancelled(const json& request_id, const std::string& session_id)
 
 void server::send_log(const request_context& ctx, const std::string& level,
                       const std::string& logger, const json& data) {
+    // A streamed request's context logs ride its POST reply stream, with
+    // the same level filtering as the session form. The route key is the
+    // request id, keyed exactly like in_flight_requests_.
+    if (!ctx.request_id.is_null()) {
+        auto stream = find_stream_route(ctx.session_id, "i:" + ctx.request_id.dump());
+        if (stream) {
+            if (!log_level_allowed(ctx.session_id, level)) {
+                return; // Level too verbose for this session
+            }
+            json params = {{"level", level}, {"logger", logger}, {"data", data}};
+            auto notif = request::create_notification("message");
+            notif.params = params;
+            stream->send_event(sse_frame(notif.to_json()));
+            return;
+        }
+    }
     send_log(ctx.session_id, level, logger, data);
 }
 

@@ -286,7 +286,7 @@ public:
                     remaining, std::chrono::milliseconds(MCP_SSE_PEER_CHECK_MS));
                 result = cv_.wait_for(lk, std::max(slice, std::chrono::milliseconds(0)), [&] {
                     return !queue_.empty() || closed_.load(std::memory_order_acquire) ||
-                           superseded();
+                           finished_ || superseded();
                 });
                 if (result || closed_.load(std::memory_order_acquire) ||
                     std::chrono::steady_clock::now() >= deadline) {
@@ -310,6 +310,14 @@ public:
             }
 
             if (closed_.load(std::memory_order_acquire) || superseded()) {
+                return false;
+            }
+
+            if (finished_ && queue_.empty()) {
+                // The final response went out and the queue drained: a clean
+                // end the provider recognizes through is_finished(). Without
+                // this the branches below would keep reporting "wrote
+                // something" with nothing left to write.
                 return false;
             }
 
@@ -378,7 +386,9 @@ public:
         try {
             std::lock_guard<std::mutex> lk(m_);
 
-            if (closed_.load(std::memory_order_acquire)) {
+            // finished_ rejects too: after finish() only the final response
+            // exists, and it went in under the same lock.
+            if (closed_.load(std::memory_order_acquire) || finished_) {
                 return false;
             }
 
@@ -402,7 +412,38 @@ public:
             return false;
         }
     }
-    
+
+    // The final response of a streamed reply: queued past the bound in one
+    // locked step, then the stream is marked finished, so the response is
+    // never dropped even when progress flooded the queue (only progress over
+    // the bound is dropped, by send_event). A closed dispatcher refuses —
+    // the result is dropped, which is what a dead client asked for. Returns
+    // false when the response could not be queued.
+    bool finish(std::string final_message) {
+        if (final_message.empty()) {
+            return false;
+        }
+        try {
+            std::lock_guard<std::mutex> lk(m_);
+            if (closed_.load(std::memory_order_acquire) || finished_) {
+                return false;
+            }
+            queue_.push_back(std::move(final_message));
+            finished_ = true;
+            cv_.notify_all();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // True once finish() queued the final response. The provider tells a
+    // clean end apart from a dead stream with this plus is_closed().
+    bool is_finished() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return finished_;
+    }
+
     void close() {
         // Change the predicate under the waiter's mutex to avoid a lost wakeup
         // between checking closed_ and entering condition_variable::wait.
@@ -453,6 +494,11 @@ private:
     std::deque<std::string> queue_;
     uint64_t stream_ = 0;
     std::atomic<bool> closed_{false};
+    // Set by finish(): the final response is queued and no more events will
+    // be accepted. Guarded by m_, like queue_ — wait_event() reads it under
+    // the lock, in the wait predicate and in the drained check below the
+    // wait loop.
+    bool finished_ = false;
     std::chrono::steady_clock::time_point last_activity_{std::chrono::steady_clock::now()};
 };
 
@@ -1139,6 +1185,45 @@ private:
     // caller must release it (see call_slot_guard in the .cpp) on every exit.
     bool try_acquire_call_slot();
 
+    // Streamed-reply routing: a POST whose params._meta carries a
+    // progressToken replies with text/event-stream instead of application/json.
+    // The request's stream is registered here while it runs, so progress
+    // notifications and context logs find it. Keys: "t:" + progress token
+    // (progress notifications) and "i:" + request id (context logs), the
+    // same id keying process_request uses for in-flight tracking.
+    //
+    // stream_routes_mutex_ is a leaf lock: it is never taken under mutex_
+    // and never held while calling event_dispatcher or writing to a socket.
+    // Lookups copy the shared_ptr out and release before any delivery.
+    std::map<std::string, std::map<std::string, std::shared_ptr<event_dispatcher>>>
+        stream_routes_;
+    mutable std::mutex stream_routes_mutex_;
+
+    enum class stream_route_result { ok, duplicate_token, stopping };
+
+    // Register a streamed request's routes. Refuses with duplicate_token
+    // when the session already routes that progress token (a second request
+    // must not steal or share the route) and with stopping while the server
+    // is going down — reading running_ under this lock is what closes the
+    // stop race: stop_impl() stores running_ = false before taking it, so a
+    // registration that acquires the lock after the sweep necessarily sees
+    // false.
+    stream_route_result register_stream_route(const std::string& session_id,
+                                              const std::string& token_key,
+                                              const std::string& id_key,
+                                              const std::shared_ptr<event_dispatcher>& stream);
+    // Remove a streamed request's routes. The id key is only removed when
+    // it still points at this request's stream: a colliding request id keeps
+    // the route of the request that claimed it first (process_request
+    // refuses the colliding id anyway).
+    void unregister_stream_route(const std::string& session_id,
+                                 const std::string& token_key,
+                                 const std::string& id_key,
+                                 const std::shared_ptr<event_dispatcher>& stream);
+    // The stream a progress token / context log routes to, or nullptr.
+    std::shared_ptr<event_dispatcher> find_stream_route(const std::string& session_id,
+                                                        const std::string& key) const;
+
     // Legacy HTTP+SSE transport (2024-11-05)
     void handle_sse(const httplib::Request& req, httplib::Response& res);
     void handle_jsonrpc(const httplib::Request& req, httplib::Response& res);
@@ -1147,6 +1232,21 @@ private:
     void handle_mcp_post(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_get(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_delete(const httplib::Request& req, httplib::Response& res);
+
+    // True when this request's reply streams: params._meta carries a
+    // progressToken AND the client's Accept header accepts
+    // text/event-stream. This is the single decision point for the trigger;
+    // the modern logLevel trigger lands here when stage 8 arrives.
+    bool wants_streamed_reply(const request& req, const std::string& accept) const;
+
+    // Streamed half of handle_mcp_post's final branch: cap, route
+    // registration, pool dispatch and the chunked reply provider. Every
+    // refusal happens before any byte of the stream starts.
+    void dispatch_streamed_call(const request& mcp_req,
+                                const std::string& session_id,
+                                const std::string& remote_addr,
+                                const json& body,
+                                httplib::Response& res);
 
     // Returns a (status, message) pair if the request must be rejected, or
     // empty string in .second if the header is acceptable. Missing header is
@@ -1212,6 +1312,10 @@ private:
     void deliver_jsonrpc(const std::string& session_id,
                          const std::shared_ptr<event_dispatcher>& dispatcher,
                          const json& message);
+
+    // True when the session's configured log level admits this level
+    // (default "warning"). Shared by send_log()'s two forms.
+    bool log_level_allowed(const std::string& session_id, const std::string& level) const;
     
     // Process a JSON-RPC request
     json process_request(const request& req,
