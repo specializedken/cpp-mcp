@@ -344,6 +344,32 @@ srv.register_tool(long_tool, [&srv](const mcp::json& args, const std::string& se
 });
 ```
 
+### Streamed POST Replies
+
+A POST to `/mcp` whose `params._meta` carries a `progressToken` gets a
+`text/event-stream` reply instead of inline JSON — as long as the request's
+`Accept` header accepts `text/event-stream`. Everything for that request
+rides the stream:
+
+- `send_progress` notifications carrying the request's token,
+- `send_log(request_context, ...)` log messages,
+- the final JSON-RPC response as the last event, which ends the stream.
+
+Session logs, broadcasts and server-to-client requests keep using the
+session's GET stream. A POST without a progress token is unchanged: inline
+`application/json`, with progress going to the GET stream.
+
+The streamed reply carries `Content-Type: text/event-stream`,
+`Cache-Control: no-cache` and `X-Accel-Buffering: no`. Streamed calls run on
+the server thread pool, so the concurrency cap still applies: a call over the
+cap is refused with the plain `503` body before any stream byte starts, and a
+second streamed request reusing a token that is already in flight is refused
+with `400` / `-32602`.
+
+If the client closes the stream, the request is cancelled: `is_cancelled()`
+turns true in the handler, the stream ends, and the handler's result is
+dropped when it arrives.
+
 ### Server-to-Client Notifications
 
 ```cpp

@@ -56,6 +56,7 @@ static json mcp_post_text(httplib::Client& cli, const std::string& path,
     if (!res) return json{{"_http_error", true}};
     json out;
     out["_status"] = res->status;
+    out["_content_type"] = res->get_header_value("Content-Type");
     if (!res->body.empty()) {
         try {
             out["_body"] = json::parse(res->body);
@@ -74,6 +75,31 @@ static json mcp_post(httplib::Client& cli, const std::string& path,
                      const json& body, const std::string& session_id = "",
                      const httplib::Headers& extra_headers = {}) {
     return mcp_post_text(cli, path, body.dump(), session_id, extra_headers);
+}
+
+// The final JSON-RPC response of a streamed POST reply: the last "data:"
+// frame of the finished SSE body (the stream ends with the response). Works
+// on the mcp_post result, whose _body_raw holds the unparseable SSE bytes.
+// Returns a null json when the body carries no parseable frame.
+static json sse_final_frame(const json& post_result) {
+    const auto raw = post_result.value("_body_raw", std::string());
+    json last;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t nl = raw.find('\n', pos);
+        const std::string line =
+            raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        if (line.rfind("data: ", 0) == 0) {
+            try {
+                last = json::parse(line.substr(6));
+            } catch (const json::exception&) {
+                // A chunk-framing artifact or partial line: not a payload.
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return last;
 }
 
 // An array nested `depth` levels deep, as JSON text.
@@ -3724,7 +3750,13 @@ TEST_F(ServerTest, ContextToolSeesSessionIdentityAndMeta) {
                             {"arguments", json::object()},
                             {"_meta", {{"progressToken", "tok-1"}}}}}};
     auto res = mcp_post(*cli_, "/mcp", req, sid);
-    ASSERT_FALSE(res["_body"]["result"]["isError"].get<bool>());
+    // The progressToken in _meta makes this a streamed reply: the body is a
+    // finished SSE stream whose last frame carries the final response. The
+    // assertion intent below is unchanged from the inline-JSON days.
+    EXPECT_EQ(res["_content_type"], "text/event-stream");
+    const json final_frame = sse_final_frame(res);
+    ASSERT_FALSE(final_frame.is_null()) << res.value("_body_raw", std::string());
+    ASSERT_FALSE(final_frame["result"]["isError"].get<bool>());
 
     EXPECT_EQ(seen.session_id, sid);
     EXPECT_TRUE(seen.has_session());
