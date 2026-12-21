@@ -239,8 +239,20 @@ srv.start_stdio();  // blocks until stdin closes or stop() is called
 - **Frame limits apply:** a line longer than `max_request_body_size` is discarded whole and answered with `-32600 "Payload too large"` (null id), keeping the next frame aligned; a frame nested deeper than `max_json_depth` is refused before parsing.
 - **The stdio session has the fixed id `"stdio"`** (also its remote address in `get_sessions()`). It never expires with `session_timeout` and does not count against `max_sessions`, because it lives as long as the transport and cannot be replaced.
 - **One transport per server.** `start()` refuses while stdio runs and `start_stdio()` refuses while HTTP runs, while a shutdown is in progress, or after a completed stdio run.
-- **Server-to-client requests are not supported** on stdio (there is no way to await an answer over the same pipe); progress and log notifications work and reach the client before the tool result that sent them.
+- **Server-to-client requests are not supported** on stdio (there is no way to await an answer over the same pipe) and are never written to a client that has not completed the legacy handshake; progress and log notifications work and reach the client before the tool result that sent them.
 - **Windows:** the read is blocking, so `stop()` takes effect when stdin closes.
+
+#### Modern (2026-07-28) clients over stdio
+
+With the default `protocol_eras::both` the same process serves both eras; the first thing the client sends decides which.
+
+- **Discover probe.** A dual-era client sends `server/discover` first, with the modern `_meta` fields. A `DiscoverResult` means the server is modern; an unsupported version gets `-32022` with `data.supported` (a recognised modern error, so the client must not fall back); any other error (a legacy-only server answers `-32600` before `initialize`) means the client falls back to `initialize`. A modern client needs no `initialize` at all: every request stands on its own `_meta`.
+- **Era of the process.** A request with modern `_meta` is served statelessly until the client completes the legacy handshake (`initialize`, then `notifications/initialized`). From then on the process is legacy: modern `_meta` is ignored and the legacy rules apply to every later request. A `notifications/initialized` with no answered `initialize` before it is ignored (a warning goes to stderr), and always under `protocol_eras::modern`, which also refuses `initialize` with the supported versions in `error.data.supported`.
+- **No server-to-client requests, no unsolicited notifications.** While the process is not legacy-initialized, `send_request`, `broadcast_notification`, `broadcast_log` and the session-id forms of `send_log` and `send_progress` write nothing (a warning goes to stderr). What a modern client receives is its replies and, for an in-flight request, `send_progress(ctx, ...)` and `send_log(ctx, ...)` output (logs only when the request carried `logLevel`). Under a legacy-initialized process all of these work as before.
+- **Cancellation.** `notifications/cancelled` reaches a modern request whether it is running or still queued. After it, the server writes nothing more for that request: no progress, no log and no reply. A cancel that arrives after the handler has returned is ignored and the reply goes out. A cancel can let at most one line through that was already being written when it was read. Legacy requests keep their replies after a cancel, but a legacy request cancelled while queued now sees the cancel from the start. Handlers should poll `is_cancelled(ctx)`.
+- **One id namespace.** Modern and legacy requests share one id space per process: an id is refused with `-32600` "Duplicate request id" from the moment it is read until its reply is written, and is accepted again after that.
+- **Shutdown.** Closing stdin cancels nothing: queued and running requests finish, their replies are written, then `start_stdio()` returns. A handler that ignores `is_cancelled` therefore keeps `start_stdio()` from returning after EOF; there is no timeout.
+- **Client responses.** A modern client must not send JSON-RPC responses. One that does is ignored, never answered, with a stderr warning. A legacy session answers server requests legitimately, so no warning there.
 
 ### Behaviour changes
 
