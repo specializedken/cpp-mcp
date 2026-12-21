@@ -4250,7 +4250,14 @@ inline bool parse_header(const char *beg, const char *end, T fn) {
 
     if (!detail::fields::is_field_value(val)) { return false; }
 
-    if (case_ignore::equal(key, "Location") ||
+    // cpp-mcp local change: headers whose name starts with "mcp-" (the MCP
+    // transport's MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Param-*)
+    // keep their raw value. They mirror JSON-RPC body fields and are compared
+    // with the body; decoding "%65vil" to "evil" would let a header differ
+    // from what an intermediary routed on.
+    const bool mcp_header =
+        key.size() >= 4 && case_ignore::equal(key.substr(0, 4), "mcp-");
+    if (mcp_header || case_ignore::equal(key, "Location") ||
         case_ignore::equal(key, "Referer")) {
       fn(key, val);
     } else {
