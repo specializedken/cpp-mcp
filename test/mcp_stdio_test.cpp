@@ -810,6 +810,34 @@ TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
 // A modern request reaches stdio with no initialize at all: discover answers
 // with the finished shape, and the per-request logLevel gates the
 // notifications/message the handler sends (stage 8).
+// A modern request over stdio belongs to no session: has_session() is false
+// although session_id still carries the transport key ("stdio") that routes
+// its replies and in-flight tracking.
+TEST_F(StdioTest, ModernRequestReportsNoSessionOverStdio) {
+    server::configuration conf;
+    conf.name = "StdioTestServer";
+    conf.version = "1.0.0";
+    conf.threadpool_size = 2;
+    srv_ = std::make_unique<server>(conf);
+    srv_->register_method(
+        "modern/who",
+        [](const json&, const request_context& ctx) -> json {
+            return {{"hasSession", ctx.has_session()},
+                    {"sessionId", ctx.session_id},
+                    {"modern", ctx.modern_request}};
+        });
+    run_stdio();
+    write_frame(rpc_frame(60, "modern/who",
+                          {{"_meta",
+                            {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                             {"io.modelcontextprotocol/clientCapabilities", json::object()}}}}));
+    const json res = read_frame();
+    ASSERT_TRUE(res.contains("result")) << res.dump();
+    EXPECT_TRUE(res["result"].value("modern", false));
+    EXPECT_FALSE(res["result"].value("hasSession", true));
+    EXPECT_EQ("stdio", res["result"].value("sessionId", ""));
+}
+
 TEST_F(StdioTest, ModernDiscoverAndLogLevelOverStdio) {
     server::configuration conf;
     conf.name = "StdioTestServer";

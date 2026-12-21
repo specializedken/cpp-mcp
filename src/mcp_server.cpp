@@ -116,6 +116,102 @@ bool is_valid_log_level(const mcp::json& value) {
            level == "alert" || level == "emergency";
 }
 
+// Strict standard-alphabet Base64 with padding: no whitespace, no URL
+// alphabet, padding only at the very end.
+bool base64_decode_strict(const std::string& in, std::string& out) {
+    out.clear();
+    if (in.size() % 4 != 0) {
+        return false;
+    }
+    const auto value_of = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); i += 4) {
+        int v[4] = {0, 0, 0, 0};
+        int pad = 0;
+        for (int j = 0; j < 4; ++j) {
+            const char c = in[i + j];
+            if (c == '=') {
+                if (i + 4 != in.size() || j < 2) {
+                    return false;
+                }
+                ++pad;
+            } else {
+                if (pad != 0) {
+                    return false;
+                }
+                v[j] = value_of(c);
+                if (v[j] < 0) {
+                    return false;
+                }
+            }
+        }
+        const unsigned n = (static_cast<unsigned>(v[0]) << 18) |
+                           (static_cast<unsigned>(v[1]) << 12) |
+                           (static_cast<unsigned>(v[2]) << 6) |
+                           static_cast<unsigned>(v[3]);
+        out.push_back(static_cast<char>((n >> 16) & 0xff));
+        if (pad < 2) out.push_back(static_cast<char>((n >> 8) & 0xff));
+        if (pad < 1) out.push_back(static_cast<char>(n & 0xff));
+    }
+    return true;
+}
+
+// Decodes the value of a header that mirrors a body field (Mcp-Name,
+// Mcp-Param-*): the "=?base64?...?=" sentinel (case-sensitive) is Base64 of
+// the UTF-8 value; anything else must be a plain ASCII field value (visible
+// characters, interior space or tab). Returns false with a reason otherwise.
+bool decode_mirrored_header(const std::string& raw, std::string& out,
+                            std::string& reason) {
+    static const std::string prefix = "=?base64?";
+    static const std::string suffix = "?=";
+    if (raw.size() >= prefix.size() + suffix.size() &&
+        raw.compare(0, prefix.size(), prefix) == 0 &&
+        raw.compare(raw.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        const std::string payload =
+            raw.substr(prefix.size(), raw.size() - prefix.size() - suffix.size());
+        if (!base64_decode_strict(payload, out)) {
+            reason = "invalid Base64";
+            return false;
+        }
+        return true;
+    }
+    for (const char ch : raw) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (!((c >= 0x21 && c <= 0x7e) || c == ' ' || c == '\t')) {
+            reason = "invalid characters";
+            return false;
+        }
+    }
+    out = raw;
+    return true;
+}
+
+// The HTTP status of a modern reply that went through process_request: the
+// protocol errors with a mandated status, and nothing else. A handler's own
+// errors (a tool failure, invalid params, an internal error) stay 200, the
+// same as the legacy path.
+int modern_status_for(const mcp::json& result) {
+    if (result.is_object() && result.contains("error") && result["error"].is_object() &&
+        result["error"].contains("code") && result["error"]["code"].is_number_integer()) {
+        const int code = result["error"]["code"].get<int>();
+        if (code == static_cast<int>(mcp::error_code::header_mismatch) ||
+            code == static_cast<int>(mcp::error_code::missing_required_client_capability) ||
+            code == static_cast<int>(mcp::error_code::unsupported_protocol_version)) {
+            return 400;
+        }
+        if (code == static_cast<int>(mcp::error_code::method_not_found)) {
+            return 404;
+        }
+    }
+    return 200;
+}
+
 // Releases a concurrent-call slot when it goes out of scope, so every exit
 // path from handle_mcp_post (including an unexpected exception) gives the
 // slot back. process_request never throws, but the guard keeps the accounting
@@ -186,9 +282,10 @@ void set_jsonrpc_error(httplib::Response& res,
                        int status,
                        const mcp::json& id,
                        mcp::error_code code,
-                       const std::string& message) {
+                       const std::string& message,
+                       const mcp::json& data = mcp::json::object()) {
     res.status = status;
-    res.set_content(wire(mcp::response::create_error(id, code, message).to_json()),
+    res.set_content(wire(mcp::response::create_error(id, code, message, data).to_json()),
                     "application/json");
 }
 
@@ -2404,7 +2501,8 @@ bool server::origin_is_allowed(const httplib::Request& req) const {
 
 void server::set_cors_headers(const httplib::Request& req,
                               httplib::Response& res,
-                              const std::string& methods) const {
+                              const std::string& methods,
+                              bool modern_response) const {
     const std::string origin = req.get_header_value("Origin");
     if (origin.empty() || !origin_is_allowed(req)) {
         return;  // no browser (or a refused one): no CORS headers
@@ -2420,7 +2518,11 @@ void server::set_cors_headers(const httplib::Request& req,
     res.set_header("Access-Control-Allow-Methods", methods);
     res.set_header("Access-Control-Allow-Headers",
                    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+    // A modern response has no session id and no version header to expose;
+    // the one header a browser client needs is the cap's Retry-After.
+    res.set_header("Access-Control-Expose-Headers",
+                   modern_response ? "Retry-After"
+                                   : "Mcp-Session-Id, MCP-Protocol-Version");
 }
 
 server::authorization server::authorize_request(const httplib::Request& req,
@@ -2596,10 +2698,17 @@ bool server::try_acquire_call_slot() {
 }
 
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
-    set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
+    // A request that declares a modern version in its header (or any request
+    // to a modern-only server) has no session: Mcp-Session-Id is ignored,
+    // even for the auth handler.
+    const std::string header_version = req.get_header_value("MCP-Protocol-Version");
+    const bool modern_header = protocol_eras_ != protocol_eras::legacy &&
+                               is_modern_version(header_version);
+    const bool ignore_session = modern_header || protocol_eras_ == protocol_eras::modern;
+    set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS", modern_header);
 
     // Get or create session
-    std::string session_id = req.get_header_value("Mcp-Session-Id");
+    std::string session_id = ignore_session ? "" : req.get_header_value("Mcp-Session-Id");
 
     const auto authorization = authorize_request(req, session_id);
     if (authorization.result.status != auth_status::authorized) {
@@ -2626,8 +2735,9 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         }
     }
 
-    // Reflect the protocol version of this exchange on every response.
-    {
+    // Reflect the protocol version of this exchange on every response. A
+    // modern response carries none: the header is request metadata there.
+    if (!modern_header) {
         std::string ver = !session_id.empty() ? session_protocol_version(session_id) : "";
         if (ver.empty()) ver = LATEST_MCP_VERSION;
         res.set_header("MCP-Protocol-Version", ver);
@@ -2661,7 +2771,119 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         return;
     }
 
+    switch (classify_post(header_version, body)) {
+    case post_path::refuse_initialize:
+        // initialize is a removed method under the modern era, and a legacy
+        // client is told which versions the server does speak.
+        make_response_modern(res);
+        set_jsonrpc_error(res, 404, request_id_or_null(body), error_code::method_not_found,
+                          "Method not found: initialize",
+                          json{{"supported", supported_mcp_versions(protocol_eras_)}});
+        return;
+    case post_path::header_required:
+        // A modern-only server supports no client that omits the header
+        // (streamable-http, Protocol Version Header): Server Validation.
+        make_response_modern(res);
+        set_jsonrpc_error(res, 400, request_id_or_null(body), error_code::header_mismatch,
+                          "Header mismatch: MCP-Protocol-Version header is required");
+        return;
+    case post_path::modern:
+        post_modern(req, res, body, authorization);
+        return;
+    case post_path::legacy:
+        break;
+    }
+    // The legacy path sees the session id exactly as the client sent it.
+    session_id = req.get_header_value("Mcp-Session-Id");
     post_legacy(req, res, body, std::move(session_id), authorization);
+}
+
+server::post_path server::classify_post(const std::string& header_version,
+                                        const json& body) const {
+    if (protocol_eras_ == protocol_eras::legacy) {
+        return post_path::legacy;
+    }
+    // initialize is never modern: legacy under both, refused under modern.
+    if (body.contains("method") && body["method"].is_string() &&
+        body["method"] == "initialize") {
+        return protocol_eras_ == protocol_eras::modern ? post_path::refuse_initialize
+                                                       : post_path::legacy;
+    }
+    bool modern = is_modern_version(header_version);
+    const std::vector<std::string> supported = supported_mcp_versions(protocol_eras_);
+    const auto serves = [&](const std::string& v) {
+        return std::find(supported.begin(), supported.end(), v) != supported.end();
+    };
+    if (body.contains("params") && body["params"].is_object() &&
+        body["params"].contains("_meta") && body["params"]["_meta"].is_object()) {
+        const json& meta = body["params"]["_meta"];
+        if (meta.contains(kMetaProtocolVersion) && meta[kMetaProtocolVersion].is_string()) {
+            const std::string v = meta[kMetaProtocolVersion].get<std::string>();
+            if (is_modern_version(v) || !serves(v)) {
+                modern = true;
+            }
+        }
+    }
+    // A version header the modern-only era does not serve is answered with
+    // the unsupported-version error, not the legacy rules.
+    if (protocol_eras_ == protocol_eras::modern && !header_version.empty() &&
+        !is_modern_version(header_version)) {
+        modern = true;
+    }
+    if (modern) {
+        return post_path::modern;
+    }
+    return protocol_eras_ == protocol_eras::modern ? post_path::header_required
+                                                   : post_path::legacy;
+}
+
+std::string server::modern_http_key(std::uint64_t n) {
+    // Not a valid session id: real ones are UUIDs over [0-9a-f-].
+    return "http-modern:" + std::to_string(n);
+}
+
+void server::make_response_modern(httplib::Response& res) const {
+    res.headers.erase("MCP-Protocol-Version");
+    res.headers.erase("Mcp-Session-Id");
+    if (res.headers.find("Access-Control-Expose-Headers") != res.headers.end()) {
+        res.headers.erase("Access-Control-Expose-Headers");
+        res.set_header("Access-Control-Expose-Headers", "Retry-After");
+    }
+}
+
+bool server::has_method_handler(const std::string& method) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return method_handlers_.find(method) != method_handlers_.end();
+}
+
+json server::modern_meta_error(const request& req, const json& meta) const {
+    // The required keys of the modern _meta, checked before anything runs.
+    // A missing or malformed required field is invalid params; the version
+    // itself was already checked by the routing.
+    if (!meta.contains(kMetaClientCapabilities) ||
+        !meta[kMetaClientCapabilities].is_object()) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Missing required _meta field: "
+                   "io.modelcontextprotocol/clientCapabilities")
+            .to_json();
+    }
+    if (meta.contains(kMetaClientInfo) && !meta[kMetaClientInfo].is_object()) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Invalid _meta: clientInfo must be an object")
+            .to_json();
+    }
+    // The logging page: an invalid _meta logLevel is rejected with -32602
+    // rather than silently ignored, so the client learns its logs will not
+    // arrive.
+    if (meta.contains(kMetaLogLevel) && !is_valid_log_level(meta[kMetaLogLevel])) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Invalid _meta: logLevel must be one of the syslog levels")
+            .to_json();
+    }
+    return nullptr;
 }
 
 // The legacy Streamable HTTP POST path (2025-03-26 to 2025-11-25): sessions
@@ -2837,6 +3059,202 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
     res.set_content(wire(result), "application/json");
 }
 
+// The 2026-07-28 POST path. Stateless: Mcp-Session-Id is never read, nothing
+// session-keyed is created, and the per-request bookkeeping lives under a key
+// unique to this POST. Every header or _meta refusal is a plain JSON body with
+// a 4xx status and happens before anything is dispatched or streamed.
+void server::post_modern(const httplib::Request& req, httplib::Response& res,
+                         const json& body, const authorization& authorization) {
+    make_response_modern(res);
+    const json id = request_id_or_null(body);
+
+    const auto reject = [&](int status, error_code code, const std::string& message,
+                            const json& data = json::object()) {
+        set_jsonrpc_error(res, status, id, code, message, data);
+    };
+    const auto mismatch = [&](const std::string& message) {
+        reject(400, error_code::header_mismatch, "Header mismatch: " + message);
+    };
+    // A mirrored header must appear at most once: components may pick
+    // different copies of a repeated one.
+    const auto duplicated = [&](const char* name) {
+        return req.get_header_value_count(name) > 1;
+    };
+
+    request mcp_req;
+    try {
+        mcp_req = parse_jsonrpc_message(body);
+    } catch (const mcp_exception& e) {
+        reject(400, e.code(), e.what());
+        return;
+    } catch (const std::exception& e) {
+        LOG_WARNING("Invalid JSON-RPC request: ", log_safe(e.what()));
+        reject(400, error_code::invalid_request, "Invalid JSON-RPC request");
+        return;
+    }
+    const bool notification = mcp_req.is_notification();
+
+    // Protocol version: header against _meta.
+    if (duplicated("MCP-Protocol-Version")) {
+        mismatch("MCP-Protocol-Version appears more than once");
+        return;
+    }
+    const std::string header_version = req.get_header_value("MCP-Protocol-Version");
+    const std::vector<std::string> supported = supported_mcp_versions(protocol_eras_);
+    const auto serves = [&](const std::string& v) {
+        return std::find(supported.begin(), supported.end(), v) != supported.end();
+    };
+    if (!header_version.empty() && !serves(header_version)) {
+        reject(400, error_code::unsupported_protocol_version,
+               "Unsupported protocol version",
+               unsupported_protocol_version_data(supported, header_version));
+        return;
+    }
+    const json* meta = nullptr;
+    if (mcp_req.params.is_object() && mcp_req.params.contains("_meta") &&
+        mcp_req.params["_meta"].is_object()) {
+        meta = &mcp_req.params["_meta"];
+    }
+    const json* body_version = nullptr;
+    if (meta != nullptr && meta->contains(kMetaProtocolVersion)) {
+        body_version = &(*meta)[kMetaProtocolVersion];
+        if (body_version->is_string()) {
+            const std::string v = body_version->get<std::string>();
+            if (!serves(v)) {
+                reject(400, error_code::unsupported_protocol_version,
+                       "Unsupported protocol version",
+                       unsupported_protocol_version_data(supported, v));
+                return;
+            }
+        } else {
+            reject(400, error_code::invalid_params,
+                   "Invalid _meta: protocolVersion must be a string");
+            return;
+        }
+    }
+    if (header_version.empty()) {
+        mismatch("MCP-Protocol-Version header is required");
+        return;
+    }
+    if (body_version != nullptr) {
+        if (body_version->get<std::string>() != header_version) {
+            mismatch("MCP-Protocol-Version header does not match _meta protocolVersion");
+            return;
+        }
+    } else if (!notification) {
+        mismatch("_meta protocolVersion is required");
+        return;
+    }
+
+    // Mcp-Method mirrors the method.
+    if (duplicated("Mcp-Method")) {
+        mismatch("Mcp-Method appears more than once");
+        return;
+    }
+    const bool has_method_header = req.has_header("Mcp-Method");
+    const std::string method_header = req.get_header_value("Mcp-Method");
+    if (has_method_header && method_header != mcp_req.method) {
+        mismatch("Mcp-Method does not match the request method");
+        return;
+    }
+
+    if (notification) {
+        // The core defines no client notification over HTTP: accept and
+        // ignore. One naming a removed method cannot be accepted.
+        if (is_removed_modern_method(mcp_req.method)) {
+            set_jsonrpc_error(res, 404, nullptr, error_code::method_not_found,
+                              "Method not found: " + mcp_req.method);
+            return;
+        }
+        res.status = 202;
+        return;
+    }
+
+    if (!has_method_header) {
+        mismatch("Mcp-Method header is required");
+        return;
+    }
+
+    // Mcp-Name mirrors params.name / params.uri.
+    const char* name_field = nullptr;
+    if (mcp_req.method == "tools/call" || mcp_req.method == "prompts/get") {
+        name_field = "name";
+    } else if (mcp_req.method == "resources/read") {
+        name_field = "uri";
+    }
+    if (name_field != nullptr) {
+        if (duplicated("Mcp-Name")) {
+            mismatch("Mcp-Name appears more than once");
+            return;
+        }
+        const bool has_name_header = req.has_header("Mcp-Name");
+        const bool has_body_name = mcp_req.params.is_object() &&
+                                   mcp_req.params.contains(name_field) &&
+                                   !mcp_req.params[name_field].is_null();
+        if (has_name_header) {
+            if (!has_body_name || !mcp_req.params[name_field].is_string()) {
+                mismatch(std::string("Mcp-Name is present but params.") + name_field +
+                         " is missing or not a string");
+                return;
+            }
+            std::string decoded, reason;
+            if (!decode_mirrored_header(req.get_header_value("Mcp-Name"), decoded, reason)) {
+                mismatch("Mcp-Name has " + reason);
+                return;
+            }
+            if (decoded != mcp_req.params[name_field].get<std::string>()) {
+                mismatch("Mcp-Name does not match params." + std::string(name_field));
+                return;
+            }
+        } else if (has_body_name) {
+            mismatch("Mcp-Name header is required");
+            return;
+        }
+    }
+
+    // _meta contents (required keys, clientInfo, logLevel): answered here so
+    // a handler's own -32602 stays a 200, and never as a stream.
+    {
+        static const json no_meta = json::object();
+        json meta_error = modern_meta_error(mcp_req, meta != nullptr ? *meta : no_meta);
+        if (!meta_error.is_null()) {
+            res.status = 400;
+            res.set_content(wire(meta_error), "application/json");
+            return;
+        }
+    }
+
+    // Streamed replies refuse unknown and removed methods before the stream
+    // starts: its status is fixed at 200 once the first byte is out.
+    const std::string key = modern_http_key(modern_http_seq_.fetch_add(1) + 1);
+    if (wants_streamed_reply(mcp_req, req.get_header_value("Accept"))) {
+        if (is_removed_modern_method(mcp_req.method) ||
+            !has_method_handler(mcp_req.method)) {
+            reject(404, error_code::method_not_found,
+                   "Method not found: " + mcp_req.method);
+            return;
+        }
+        dispatch_streamed_call(mcp_req, key, req.remote_addr, body, res,
+                               authorization.result.principal);
+        return;
+    }
+
+    std::optional<call_slot_guard> slot;
+    if (is_capped_call_method(mcp_req.method) && max_concurrent_calls_ > 0) {
+        if (!try_acquire_call_slot()) {
+            res.set_header("Retry-After", "1");
+            reject(503, error_code::internal_error, "Server busy");
+            return;
+        }
+        slot.emplace(concurrent_calls_);
+    }
+
+    json result = process_request(mcp_req, key, req.remote_addr,
+                                  authorization.result.principal);
+    res.status = modern_status_for(result);
+    res.set_content(wire(result), "application/json");
+}
+
 // The single decision point for the streamed-reply trigger: a request whose
 // params._meta carries a progressToken gets a text/event-stream reply — but
 // only when the client's Accept header accepts that media type. A server may
@@ -2938,7 +3356,8 @@ void server::dispatch_streamed_call(const request& mcp_req,
                                     const std::string& session_id,
                                     const std::string& remote_addr,
                                     const json& body,
-                                    httplib::Response& res) {
+                                    httplib::Response& res,
+                                    const std::string& principal) {
     // Cap first: a call over the cap is refused before any stream byte,
     // exactly like the inline path's 503. The worker takes the slot directly
     // and holds no guard on its stack: the pool task below owns the slot
@@ -2994,8 +3413,8 @@ void server::dispatch_streamed_call(const request& mcp_req,
     }
 
     try {
-        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, stream,
-                              token_key, id_key, slot_held] {
+        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, principal,
+                              stream, token_key, id_key, slot_held] {
             // The worker admitted this call and handed the slot over: the
             // guard gives it back on every exit path below.
             std::optional<call_slot_guard> call_slot;
@@ -3019,7 +3438,7 @@ void server::dispatch_streamed_call(const request& mcp_req,
             // stream — even when the server stopped mid-call: the handler
             // saw is_cancelled(), and the finish below is a no-op on the
             // closed stream.
-            json result = process_request(mcp_req, session_id, remote_addr);
+            json result = process_request(mcp_req, session_id, remote_addr, principal);
 
             // The final response is the last event and ends the stream.
             // finish() pushes it past the queue bound in one locked step,
@@ -3243,7 +3662,8 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
 
 json server::process_request(const request& req,
                              const std::string& session_id,
-                             const std::string& remote_addr) {
+                             const std::string& remote_addr,
+                             const std::string& principal) {
     // 2026-07-28 routing, ahead of everything else. The order matters:
     // initialize under the modern era is refused outright; an initialized
     // legacy session outranks modern _meta (its client established legacy
@@ -3293,7 +3713,7 @@ json server::process_request(const request& req,
                     // notification machinery below, unchanged.
                 } else {
                     return serve_modern_request(req, meta, session_id,
-                                                remote_addr);
+                                                remote_addr, principal);
                 }
             } else {
                 // The versioning page: a server that does not implement the
@@ -3510,32 +3930,13 @@ json server::process_request(const request& req,
 
 json server::serve_modern_request(const request& req, const json& meta,
                                   const std::string& session_id,
-                                  const std::string& remote_addr) {
-    // The required keys of the modern _meta, checked before anything runs.
-    // A missing or malformed required field is invalid params; the version
-    // itself was already checked by the routing.
-    if (!meta.contains(kMetaClientCapabilities) ||
-        !meta[kMetaClientCapabilities].is_object()) {
-        return response::create_error(
-                   req.id, error_code::invalid_params,
-                   "Missing required _meta field: "
-                   "io.modelcontextprotocol/clientCapabilities")
-            .to_json();
-    }
-    if (meta.contains(kMetaClientInfo) && !meta[kMetaClientInfo].is_object()) {
-        return response::create_error(
-                   req.id, error_code::invalid_params,
-                   "Invalid _meta: clientInfo must be an object")
-            .to_json();
-    }
-    // The logging page: an invalid _meta logLevel is rejected with -32602
-    // rather than silently ignored, so the client learns its logs will not
-    // arrive.
-    if (meta.contains(kMetaLogLevel) && !is_valid_log_level(meta[kMetaLogLevel])) {
-        return response::create_error(
-                   req.id, error_code::invalid_params,
-                   "Invalid _meta: logLevel must be one of the syslog levels")
-            .to_json();
+                                  const std::string& remote_addr,
+                                  const std::string& principal) {
+    {
+        json meta_error = modern_meta_error(req, meta);
+        if (!meta_error.is_null()) {
+            return meta_error;
+        }
     }
     if (is_removed_modern_method(req.method)) {
         // The routing sends only requests here (notifications are answered
@@ -3600,7 +4001,8 @@ json server::serve_modern_request(const request& req, const json& meta,
     try {
         LOG_INFO("Calling modern method handler: ", log_safe(req.method));
         json result = handler(
-            req.params, make_modern_context(req, meta, session_id, remote_addr));
+            req.params,
+            make_modern_context(req, meta, session_id, remote_addr, principal));
         LOG_INFO("Modern method call successful: ", log_safe(req.method));
         return response::create_success(req.id, finish_modern_result(req.method, result))
             .to_json();
@@ -3697,7 +4099,8 @@ json server::finish_modern_result(const std::string& method, json result) const 
 
 request_context server::make_modern_context(const request& req, const json& meta,
                                             const std::string& session_id,
-                                            const std::string& remote_addr) const {
+                                            const std::string& remote_addr,
+                                            const std::string& principal) const {
     // Filled from the request's own _meta only — never from session state,
     // which a modern request does not have. The session id keeps the
     // transport's id (stdio reply routing and in-flight keying need it) but
@@ -3719,7 +4122,10 @@ request_context server::make_modern_context(const request& req, const json& meta
             ctx.client_version = info["version"].get<std::string>();
         }
     }
-    // principal stays empty: a modern request has no session binding.
+    // The principal is this request's own authentication result, handed in
+    // by the transport (empty without an auth handler, or when the handler
+    // reports none): a modern request has no session binding to read it from.
+    ctx.principal = principal;
     // The routing validated the logLevel already (a missing or invalid one
     // never reaches a handler); when present, the modern log machinery
     // filters by it instead of any session level, and sends nothing at all
