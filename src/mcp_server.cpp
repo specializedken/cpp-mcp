@@ -65,6 +65,28 @@ std::string wire(const mcp::json& message) {
     return message.dump(-1, ' ', false, mcp::json::error_handler_t::replace);
 }
 
+// Methods that count against the concurrent-call cap: the ones that can run
+// long enough to occupy a worker. Everything else (tools/list, ping,
+// prompts/list, resources/list, notifications, ...) is cheap and never capped.
+bool is_capped_call_method(const std::string& method) {
+    return method == "tools/call" || method == "resources/read" ||
+           method == "prompts/get";
+}
+
+// Releases a concurrent-call slot when it goes out of scope, so every exit
+// path from handle_mcp_post (including an unexpected exception) gives the
+// slot back. process_request never throws, but the guard keeps the accounting
+// correct regardless.
+class call_slot_guard {
+public:
+    explicit call_slot_guard(std::atomic<size_t>& counter) : counter_(counter) {}
+    ~call_slot_guard() { counter_.fetch_sub(1, std::memory_order_release); }
+    call_slot_guard(const call_slot_guard&) = delete;
+    call_slot_guard& operator=(const call_slot_guard&) = delete;
+private:
+    std::atomic<size_t>& counter_;
+};
+
 // Splits a stdio byte stream into newline-delimited frames and enforces the
 // frame size limit: a line longer than max_frame is dropped whole and
 // reported once through on_oversize, so the next frame starts aligned. An
@@ -883,6 +905,7 @@ server::server(const server::configuration& conf)
     , read_timeout_sec_(conf.read_timeout_sec)
     , write_timeout_sec_(conf.write_timeout_sec)
     , keep_alive_timeout_sec_(conf.keep_alive_timeout_sec)
+    , max_concurrent_calls_(conf.max_concurrent_calls)
 {
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -1047,6 +1070,15 @@ bool server::start(bool blocking) {
     http_server_->set_read_timeout(read_timeout_sec_);
     http_server_->set_write_timeout(write_timeout_sec_);
     http_server_->set_keep_alive_timeout(keep_alive_timeout_sec_);
+
+    // A cap at or above the worker count (or unlimited) lets admitted calls
+    // occupy every worker, which is exactly the starvation the cap exists to
+    // prevent. Warn once; do not refuse -- the host may have a reason.
+    if (max_concurrent_calls_ == 0 || max_concurrent_calls_ >= http_thread_pool_size_) {
+        LOG_WARNING("max_concurrent_calls (", max_concurrent_calls_,
+                    ") is not below http_thread_pool_size (", http_thread_pool_size_,
+                    "): slow calls can occupy every worker and starve other methods");
+    }
 
     // Bind on THIS thread, so start() returns the bind outcome as a fact.
     //
@@ -2451,6 +2483,23 @@ request server::parse_jsonrpc_message(const json& j) const {
     return req;
 }
 
+// Take a concurrent-call slot if the cap allows it. Exact CAS loop so the
+// counter never overshoots the cap: with N callers and a cap of C, exactly C
+// slots are taken and the rest are refused. max_concurrent_calls_ of 0 means
+// unlimited and is handled by the caller (no admission needed).
+bool server::try_acquire_call_slot() {
+    const size_t cap = max_concurrent_calls_;
+    size_t expected = concurrent_calls_.load(std::memory_order_acquire);
+    while (expected < cap) {
+        if (concurrent_calls_.compare_exchange_weak(
+                expected, expected + 1, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
     set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
 
@@ -2656,6 +2705,20 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     }
 
     // Non-initialize request with an id: process synchronously and return inline JSON.
+    // Capped methods take a concurrency slot first; a call over the cap is
+    // refused immediately instead of parking a worker for its whole run. The
+    // guard gives the slot back on every exit path below.
+    std::optional<call_slot_guard> slot;
+    if (is_capped_call_method(mcp_req.method) && max_concurrent_calls_ > 0) {
+        if (!try_acquire_call_slot()) {
+            res.set_header("Retry-After", "1");
+            set_jsonrpc_error(res, 503, request_id_or_null(body),
+                              error_code::internal_error, "Server busy");
+            return;
+        }
+        slot.emplace(concurrent_calls_);
+    }
+
     json result = process_request(mcp_req, session_id, req.remote_addr);
     res.set_header("Content-Type", "application/json");
     res.set_content(wire(result), "application/json");

@@ -513,6 +513,18 @@ public:
         /** Maximum queued HTTP requests in cpp-httplib's task queue (0 = unlimited) */
         size_t max_queued_http_requests{ 128 };
 
+        /**
+         * Cap on the number of tools/call, resources/read and prompts/get
+         * requests that may run at the same time over Streamable HTTP. A call
+         * over the cap is refused immediately with 503 + Retry-After: 1 and a
+         * JSON-RPC error body keeping the request id, instead of parking an
+         * HTTP worker for its whole (possibly slow) run. Other methods are
+         * never capped. 0 means unlimited; start() warns when the cap is
+         * unlimited or not below http_thread_pool_size, because admitted calls
+         * can then occupy every worker and starve the uncapped methods.
+         */
+        unsigned int max_concurrent_calls{ 32 };
+
         /** Maximum HTTP request body size in bytes (0 = cpp-httplib compiled default) */
         size_t max_request_body_size{ 1024 * 1024 };
 
@@ -1111,6 +1123,17 @@ private:
     unsigned int read_timeout_sec_ = 5;
     unsigned int write_timeout_sec_ = 5;
     unsigned int keep_alive_timeout_sec_ = 5;
+
+    // Concurrent-call cap: counts tools/call, resources/read and prompts/get
+    // requests running at the same time over Streamable HTTP. 0 = unlimited.
+    // The counter is only ever touched on the admission path in
+    // handle_mcp_post, so a stalled call holds its slot until it returns.
+    unsigned int max_concurrent_calls_ = 32;
+    std::atomic<size_t> concurrent_calls_{0};
+
+    // Try to take a concurrent-call slot. Returns true if one was taken; the
+    // caller must release it (see call_slot_guard in the .cpp) on every exit.
+    bool try_acquire_call_slot();
 
     // Legacy HTTP+SSE transport (2024-11-05)
     void handle_sse(const httplib::Request& req, httplib::Response& res);

@@ -14,8 +14,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -237,6 +240,410 @@ TEST_F(TimeoutTest, KeepAliveTimeoutVisibleInResponseHeader) {
     std::string keep_alive = res->get_header_value("Keep-Alive");
     EXPECT_NE(keep_alive.find("timeout=7"), std::string::npos)
         << "Keep-Alive header: " << keep_alive;
+}
+
+// ===========================================================================
+// Slow calls must not starve the other methods
+// ===========================================================================
+
+// The concurrent-call cap admits at most max_concurrent_calls (default 32)
+// tools/call / resources/read / prompts/get at once; calls beyond the cap are
+// refused immediately with 503 instead of occupying a worker. Without the cap,
+// a pile of slow calls can park every HTTP worker and tools/list queues behind
+// them with no reply.
+//
+// This test uses the DEFAULT cap and never names the configuration field, so
+// it compiles against a tree without the cap -- and must fail there: with 40
+// workers and no cap, all 40 gated calls park every worker and tools/list gets
+// no response within its deadline. With the cap in place, 32 calls park, 8 are
+// refused, and 8 workers stay free for tools/list.
+class StarvationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        port_ = next_hygiene_port();
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port_;
+        conf.name = "StarvationServer";
+        conf.version = "1.0.0";
+        // More workers than the default cap (32): with the cap enforced, some
+        // workers stay free for tools/list and the over-cap 503s.
+        conf.http_thread_pool_size = 40;
+        conf.max_sessions = 10;
+
+        srv_ = std::make_unique<server>(conf);
+
+        // A tool whose handler blocks until the gate opens, so each admitted
+        // call parks its worker for the duration of the test.
+        auto slow = tool_builder("slow").with_description("Gated slow call").build();
+        srv_->register_tool(slow, [this](const json&, const std::string&) -> json {
+            started_.fetch_add(1);
+            wait_for_gate();
+            return json::array({{{"type", "text"}, {"text", "done"}}});
+        });
+
+        srv_->start(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    void TearDown() override {
+        // Always release the gate first so blocked handlers (and the caller
+        // threads waiting on their replies) drain before the server stops.
+        open_gate();
+        for (auto& t : caller_threads_) {
+            t.join();
+        }
+        caller_threads_.clear();
+        if (srv_) {
+            srv_->stop();
+        }
+        srv_.reset();
+    }
+
+    // Block until open_gate() is called, with a hard deadline so a forgotten
+    // release can never hang the suite.
+    void wait_for_gate() {
+        std::unique_lock<std::mutex> lk(gate_mu_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!gate_open_ && std::chrono::steady_clock::now() < deadline) {
+            gate_cv_.wait_for(lk, std::chrono::milliseconds(100));
+        }
+    }
+
+    void open_gate() {
+        {
+            std::lock_guard<std::mutex> lk(gate_mu_);
+            gate_open_ = true;
+        }
+        gate_cv_.notify_all();
+    }
+
+    // Fire one gated tools/call from its own thread and client (httplib
+    // clients are not safe for concurrent use). finished_ counts a caller once
+    // its thread is done -- a refused (503) call finishes immediately, an
+    // admitted call after the gate, and a caller whose connect failed also
+    // finishes -- so the settle handshake below never waits on a dead connect.
+    void launch_caller(int id, const std::string& sid) {
+        caller_threads_.emplace_back([this, id, sid] {
+            httplib::Client cli("127.0.0.1", port_);
+            // Generous connect timeout: under full-suite load 40 simultaneous
+            // connects can queue behind the accept loop, and a short timeout
+            // would strand the caller and stall the settle handshake.
+            cli.set_connection_timeout(10);
+            cli.set_read_timeout(30);
+            json req = {{"jsonrpc", "2.0"}, {"id", id}, {"method", "tools/call"},
+                        {"params", {{"name", "slow"}, {"arguments", json::object()}}}};
+            httplib::Headers headers;
+            headers.emplace("Content-Type", "application/json");
+            headers.emplace("Accept", "application/json, text/event-stream");
+            headers.emplace("Mcp-Session-Id", sid);
+            cli.Post("/mcp", headers, req.dump(), "application/json");
+            finished_.fetch_add(1);
+        });
+    }
+
+    int port_ = 0;
+    std::unique_ptr<server> srv_;
+    std::atomic<int> started_{0};   // gated handlers that began running
+    std::atomic<int> finished_{0};  // caller threads done (replied, refused, or connect failed)
+    std::mutex gate_mu_;
+    std::condition_variable gate_cv_;
+    bool gate_open_ = false;
+    std::vector<std::thread> caller_threads_;
+};
+
+TEST_F(StarvationTest, SlowCallsDoNotStarveOtherMethods) {
+    // Establish a session with a control client before any caller fires.
+    httplib::Client control("127.0.0.1", port_);
+    control.set_connection_timeout(2);
+    control.set_read_timeout(5);
+    auto sid = init_session(control, port_);
+    ASSERT_FALSE(sid.empty()) << "session setup failed";
+
+    const int callers = 40;
+    for (int i = 0; i < callers; i++) {
+        launch_caller(i, sid);
+    }
+
+    // Handshake that works with or without the cap: every caller is accounted
+    // for once it has either started a handler (admitted, parked on the gate)
+    // or finished its thread (refused, or a connect that failed under load).
+    // No cap -> started reaches 40, finished stays 0. Cap -> started reaches
+    // the cap and finished makes up the difference.
+    const auto settle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (started_.load() + finished_.load() < callers &&
+           std::chrono::steady_clock::now() < settle_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_GE(started_.load() + finished_.load(), callers)
+        << "callers did not settle (started=" << started_.load()
+        << ", finished=" << finished_.load() << ")";
+
+    // The guarantee under test: tools/list still gets a reply while the slow
+    // calls hold their workers. This is what goes red without the cap. The
+    // generous connect timeout keeps a loaded accept loop from stranding this
+    // one probe; the read timeout is the starvation deadline.
+    httplib::Client lister("127.0.0.1", port_);
+    lister.set_connection_timeout(10);
+    lister.set_read_timeout(10);
+    json list_req = {{"jsonrpc", "2.0"}, {"id", 1000}, {"method", "tools/list"}};
+    httplib::Headers list_headers;
+    list_headers.emplace("Content-Type", "application/json");
+    list_headers.emplace("Accept", "application/json, text/event-stream");
+    list_headers.emplace("Mcp-Session-Id", sid);
+    auto list_res = lister.Post("/mcp", list_headers, list_req.dump(), "application/json");
+    ASSERT_TRUE(list_res) << "tools/list got no reply while slow calls were running";
+    EXPECT_EQ(list_res->status, 200);
+
+    // Release everyone and let the admitted calls drain.
+    open_gate();
+    for (auto& t : caller_threads_) {
+        t.join();
+    }
+    caller_threads_.clear();
+    // With the cap, fewer calls than callers were admitted (the rest were
+    // refused), which is exactly what kept workers free for tools/list.
+    EXPECT_LT(started_.load(), callers) << "the cap should have refused over-cap calls";
+}
+
+// ===========================================================================
+// The concurrent-call cap
+// ===========================================================================
+
+// Base for the cap tests: a server with an explicit max_concurrent_calls, a
+// gated tool whose handler parks until released, and a tool that throws on
+// its first call. Workers always exceed the cap, or over-cap calls could not
+// be refused on a free worker and the cap would be meaningless.
+class CappedCallTestBase : public ::testing::Test {
+protected:
+    void SetUpCapped(unsigned int cap, size_t workers) {
+        port_ = next_hygiene_port();
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port_;
+        conf.name = "CappedServer";
+        conf.version = "1.0.0";
+        conf.max_concurrent_calls = cap;
+        conf.http_thread_pool_size = workers;
+        conf.max_sessions = 10;
+
+        srv_ = std::make_unique<server>(conf);
+
+        auto slow = tool_builder("slow").with_description("Gated slow call").build();
+        srv_->register_tool(slow, [this](const json&, const std::string&) -> json {
+            started_.fetch_add(1);
+            wait_for_gate();
+            return json::array({{{"type", "text"}, {"text", "done"}}});
+        });
+
+        auto thrower = tool_builder("thrower")
+                           .with_description("Throws on its first call")
+                           .build();
+        srv_->register_tool(thrower, [this](const json&, const std::string&) -> json {
+            if (thrower_calls_.fetch_add(1) == 0) {
+                throw std::runtime_error("boom");
+            }
+            return json::array({{{"type", "text"}, {"text", "recovered"}}});
+        });
+
+        srv_->start(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        cli_ = std::make_unique<httplib::Client>("127.0.0.1", port_);
+        cli_->set_connection_timeout(2);
+        cli_->set_read_timeout(5);
+    }
+
+    void TearDown() override {
+        open_gate();
+        if (srv_) {
+            srv_->stop();
+        }
+        srv_.reset();
+    }
+
+    // Block until open_gate() is called, with a hard deadline so a forgotten
+    // release can never hang the suite.
+    void wait_for_gate() {
+        std::unique_lock<std::mutex> lk(gate_mu_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!gate_open_ && std::chrono::steady_clock::now() < deadline) {
+            gate_cv_.wait_for(lk, std::chrono::milliseconds(100));
+        }
+    }
+
+    void open_gate() {
+        {
+            std::lock_guard<std::mutex> lk(gate_mu_);
+            gate_open_ = true;
+        }
+        gate_cv_.notify_all();
+    }
+
+    json tools_call_request(int id, const std::string& name) {
+        return {{"jsonrpc", "2.0"}, {"id", id}, {"method", "tools/call"},
+                {"params", {{"name", name}, {"arguments", json::object()}}}};
+    }
+
+    httplib::Headers session_headers(const std::string& sid) {
+        httplib::Headers headers;
+        headers.emplace("Content-Type", "application/json");
+        headers.emplace("Accept", "application/json, text/event-stream");
+        headers.emplace("Mcp-Session-Id", sid);
+        return headers;
+    }
+
+    int port_ = 0;
+    std::unique_ptr<server> srv_;
+    std::unique_ptr<httplib::Client> cli_;
+    std::atomic<int> started_{0};
+    std::atomic<int> thrower_calls_{0};
+    std::mutex gate_mu_;
+    std::condition_variable gate_cv_;
+    bool gate_open_ = false;
+};
+
+class CallCapTest : public CappedCallTestBase {
+protected:
+    void SetUp() override { SetUpCapped(4, 8); }
+};
+
+class ThrowingCallSlotTest : public CappedCallTestBase {
+protected:
+    void SetUp() override { SetUpCapped(1, 4); }
+};
+
+// With the cap at 4, six concurrent tools/call: exactly four run, the other
+// two are refused immediately with 503 + Retry-After: 1 + a JSON-RPC error
+// body keeping the request id. Non-capped methods keep working while the cap
+// is saturated, and released slots admit new calls.
+TEST_F(CallCapTest, MaxConcurrentCallsCapsToolsCall) {
+    auto sid = init_session(*cli_, port_);
+    ASSERT_FALSE(sid.empty()) << "session setup failed";
+
+    const int callers = 6;
+    struct reply {
+        int status = 0;
+        std::string body;
+        std::string retry_after;
+    };
+    std::vector<reply> replies(callers);
+    std::atomic<int> done{0};
+    std::vector<std::thread> threads;
+
+    for (int i = 0; i < callers; i++) {
+        threads.emplace_back([this, i, sid, &replies, &done] {
+            // One client per thread: httplib clients are not safe for
+            // concurrent use.
+            httplib::Client cli("127.0.0.1", port_);
+            cli.set_connection_timeout(2);
+            cli.set_read_timeout(30);
+            auto res = cli.Post("/mcp", session_headers(sid),
+                                tools_call_request(100 + i, "slow").dump(),
+                                "application/json");
+            if (res) {
+                replies[i].status = res->status;
+                replies[i].body = res->body;
+                replies[i].retry_after = res->get_header_value("Retry-After");
+                done.fetch_add(1);
+            }
+        });
+    }
+
+    // Exactly cap calls start; the admission counter never overshoots.
+    const auto start_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (started_.load() < 4 && std::chrono::steady_clock::now() < start_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_EQ(started_.load(), 4) << "exactly the cap should run at once";
+
+    // The over-cap callers are refused quickly, without parking a worker.
+    const auto refuse_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (done.load() < 2 && std::chrono::steady_clock::now() < refuse_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_GE(done.load(), 2) << "over-cap callers should be refused";
+    EXPECT_EQ(done.load(), 2) << "only over-cap callers should be done";
+
+    int refused = 0;
+    for (int i = 0; i < callers; i++) {
+        if (replies[i].status == 0) {
+            continue; // admitted call still parked on the gate
+        }
+        refused++;
+        EXPECT_EQ(replies[i].status, 503);
+        EXPECT_EQ(replies[i].retry_after, "1");
+        json body;
+        ASSERT_NO_THROW(body = json::parse(replies[i].body))
+            << "refusal body should be JSON: " << replies[i].body;
+        EXPECT_EQ(body["error"]["code"], -32603);
+        EXPECT_EQ(body["error"]["message"], "Server busy");
+        EXPECT_EQ(body["id"], 100 + i) << "the refusal must keep the request id";
+    }
+    EXPECT_EQ(refused, 2);
+
+    // Non-capped methods keep working while the cap is saturated.
+    json list_req = {{"jsonrpc", "2.0"}, {"id", 2000}, {"method", "tools/list"}};
+    auto list_res = cli_->Post("/mcp", session_headers(sid), list_req.dump(),
+                               "application/json");
+    ASSERT_TRUE(list_res);
+    EXPECT_EQ(list_res->status, 200);
+
+    json ping_req = {{"jsonrpc", "2.0"}, {"id", 2001}, {"method", "ping"}};
+    auto ping_res = cli_->Post("/mcp", session_headers(sid), ping_req.dump(),
+                               "application/json");
+    ASSERT_TRUE(ping_res);
+    EXPECT_EQ(ping_res->status, 200);
+
+    // Release the gate: admitted calls complete and free their slots.
+    open_gate();
+    for (auto& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(done.load(), callers) << "every caller should finish";
+
+    // Slots were released: a new call is admitted immediately (the gate is
+    // open, so its handler returns at once).
+    auto fresh = cli_->Post("/mcp", session_headers(sid),
+                            tools_call_request(3000, "slow").dump(),
+                            "application/json");
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->status, 200);
+}
+
+// A tool that throws must not leak its slot: with the cap at 1, the second
+// call is admitted even though the first one threw. A tool exception is caught
+// by the tools/call handler and returned as a CallToolResult with isError set
+// (SEP-1303), so process_request returns normally and the slot guard releases
+// on the ordinary path. (Invariant test: it cannot go red without the cap
+// existing, so it guards the guard.)
+TEST_F(ThrowingCallSlotTest, ThrowingHandlerFreesCallSlot) {
+    auto sid = init_session(*cli_, port_);
+    ASSERT_FALSE(sid.empty()) << "session setup failed";
+
+    auto first = cli_->Post("/mcp", session_headers(sid),
+                            tools_call_request(1, "thrower").dump(),
+                            "application/json");
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->status, 200);
+    json first_body;
+    ASSERT_NO_THROW(first_body = json::parse(first->body));
+    // The throw became an isError result, which proves the tool ran and threw
+    // -- and that the call still completed normally, releasing its slot.
+    ASSERT_TRUE(first_body.contains("result")) << first_body.dump();
+    EXPECT_EQ(first_body["result"]["isError"], true);
+
+    auto second = cli_->Post("/mcp", session_headers(sid),
+                             tools_call_request(2, "thrower").dump(),
+                             "application/json");
+    ASSERT_TRUE(second) << "the slot from the throwing call must be released";
+    EXPECT_EQ(second->status, 200);
+    json second_body;
+    ASSERT_NO_THROW(second_body = json::parse(second->body));
+    EXPECT_TRUE(second_body.contains("result")) << second_body.dump();
+    EXPECT_EQ(second_body["result"]["isError"], false);
 }
 
 // ===========================================================================
