@@ -3305,13 +3305,16 @@ json server::process_request(const request& req,
             "Method not found: " + req.method
         ).to_json();
     } catch (const mcp_exception& e) {
-        // MCP exception
+        // MCP exception. The payload rides along when the exception carries
+        // one (the modern -32021/-32022 shapes); a null payload attaches
+        // nothing, so every older throw site keeps its exact wire format.
         LOG_ERROR("MCP exception: ", log_safe(e.what()), ", code: ",
                   static_cast<int>(e.code()));
         return response::create_error(
             req.id,
             e.code(),
-            mcp_exception_message(e, expose_error_details_, "Internal error")
+            mcp_exception_message(e, expose_error_details_, "Internal error"),
+            e.data()
         ).to_json();
     } catch (const std::exception& e) {
         // Other exceptions
