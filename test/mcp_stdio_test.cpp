@@ -955,6 +955,60 @@ TEST_F(StdioTest, SendProgressAndLogArriveBeforeResult) {
     EXPECT_EQ("done", result["result"]["content"][0].value("text", ""));
 }
 
+// A context tool on stdio sees the stdio session's identity and pushes through
+// the context forms: send_log(ctx) and send_progress(ctx) must reach the stdio
+// sink exactly like the session-id forms, and the principal stays empty
+// because stdio sessions carry no auth.
+TEST_F(StdioTest, ContextToolSeesStdioSessionAndPushes) {
+    srv_ = make_server();
+    auto probe = tool_builder("probe").with_description("Probe").build();
+    srv_->register_tool(probe,
+                        [srv = srv_.get()](const json&, const request_context& ctx) -> json {
+                            srv->send_progress(ctx, "tok-ctx", 1, 2, "halfway");
+                            srv->send_log(ctx, "error", "probe", json("oops"));
+                            // The observations ride back in the result rather
+                            // than being read across threads (the idiom of
+                            // CancellationReachesTheHandler above).
+                            return {{"sessionId", ctx.session_id},
+                                    {"remoteAddr", ctx.remote_addr},
+                                    {"hasSession", ctx.has_session()},
+                                    {"principal", ctx.principal},
+                                    {"protocolVersion", ctx.protocol_version},
+                                    {"clientName", ctx.client_name}};
+                        });
+    run_stdio();
+    handshake();
+
+    write_frame(rpc_frame(1, "tools/call", {{"name", "probe"}}));
+
+    // The context-form pushes arrive before the result, in call order.
+    const json progress = read_frame();
+    ASSERT_TRUE(progress.is_object()) << "expected a JSON object on stdout";
+    EXPECT_EQ("notifications/progress", progress.value("method", ""));
+    const json progress_params =
+        progress.contains("params") ? progress["params"] : json::object();
+    EXPECT_EQ("tok-ctx", progress_params.value("progressToken", ""));
+
+    const json log_note = read_frame();
+    ASSERT_TRUE(log_note.is_object()) << "expected a JSON object on stdout";
+    EXPECT_EQ("notifications/message", log_note.value("method", ""));
+    const json log_params =
+        log_note.contains("params") ? log_note["params"] : json::object();
+    EXPECT_EQ("error", log_params.value("level", ""));
+    EXPECT_EQ("probe", log_params.value("logger", ""));
+
+    const json result = read_frame();
+    EXPECT_EQ(1, result.value("id", 0));
+    ASSERT_TRUE(result.contains("result")) << result.dump();
+    const json seen = result["result"]["content"];
+    EXPECT_EQ("stdio", seen.value("sessionId", ""));
+    EXPECT_EQ("stdio", seen.value("remoteAddr", ""));
+    EXPECT_TRUE(seen.value("hasSession", false));
+    EXPECT_EQ("", seen.value("principal", "unset"));
+    EXPECT_FALSE(seen.value("protocolVersion", "").empty());
+    EXPECT_EQ("StdioTestClient", seen.value("clientName", ""));
+}
+
 // ---------------------------------------------------------------------------
 // Shutdown and admission
 // ---------------------------------------------------------------------------
