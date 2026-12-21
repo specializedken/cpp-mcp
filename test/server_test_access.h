@@ -99,6 +99,21 @@ struct server_test_access {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_dispatchers_.size();
     }
+    // Every in-flight entry across all transport ids, and every registered
+    // stream route: the modern HTTP path keys both under a per-POST key and
+    // must leave neither behind.
+    static size_t in_flight_total(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        size_t n = 0;
+        for (const auto &entry : srv.in_flight_requests_) n += entry.second.size();
+        return n;
+    }
+    static size_t stream_route_total(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.stream_routes_mutex_);
+        size_t n = 0;
+        for (const auto &entry : srv.stream_routes_) n += entry.second.size();
+        return n;
+    }
     // The concurrent-call cap counter: how many calls are admitted right
     // now. Atomic, so no lock needed.
     static size_t active_call_slots(server &srv) {

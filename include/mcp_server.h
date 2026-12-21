@@ -82,7 +82,12 @@ struct request_context {
     // and sends nothing for a modern request without it.
     std::optional<std::string> request_log_level;
 
-    bool has_session() const { return !session_id.empty(); }
+    // True when the request belongs to a legacy session. A modern request
+    // never does, even though session_id carries the transport's key for it
+    // (the stdio pseudo-session id, or a per-POST key over HTTP): the key
+    // exists so in-flight tracking, stream routes and send_progress /
+    // send_log(ctx) can find the request, not to name a session.
+    bool has_session() const { return !session_id.empty() && !modern_request; }
 };
 
 // Context-aware handler signatures. Prefer these for new code.
@@ -1114,12 +1119,23 @@ private:
     // in a modified copy on every write, so readers never see half-updated
     // state and never block. Registration is rare compared to request
     // handling, so the copy on write costs nothing worth worrying about.
+    // A tool argument mirrored into an HTTP header by an x-mcp-header
+    // annotation: the header name, the chain of "properties" keys leading
+    // to the argument, and its primitive type.
+    struct mirrored_param {
+        std::string header;
+        std::vector<std::string> path;
+        std::string type;
+    };
+
     struct registry {
         std::string name;
         std::string version;
         json capabilities;
         std::string instructions;
         std::map<std::string, std::pair<tool, context_tool_handler>> tools;
+        // Per tool, the arguments its x-mcp-header annotations mirror.
+        std::map<std::string, std::vector<mirrored_param>> tool_headers;
         std::map<std::string, std::shared_ptr<resource>> resources;
         std::vector<resource_template_entry> resource_templates;
         std::map<std::string, std::pair<prompt, context_prompt_handler>> prompts;
@@ -1226,6 +1242,8 @@ private:
     // handle_mcp_post, so a stalled call holds its slot until it returns.
     unsigned int max_concurrent_calls_ = 32;
     std::atomic<size_t> concurrent_calls_{0};
+    // Source of the per-POST keys of modern HTTP requests.
+    std::atomic<std::uint64_t> modern_http_seq_{0};
     // Copied from the configuration in the constructor and read-only after:
     // era routing and the cache hints on modern results.
     protocol_eras protocol_eras_{protocol_eras::both};
@@ -1298,7 +1316,8 @@ private:
                                 const std::string& session_id,
                                 const std::string& remote_addr,
                                 const json& body,
-                                httplib::Response& res);
+                                httplib::Response& res,
+                                const std::string& principal = {});
 
     // Returns a (status, message) pair if the request must be rejected, or
     // empty string in .second if the header is acceptable. Missing header is
@@ -1330,7 +1349,8 @@ private:
     // gets no CORS headers.
     void set_cors_headers(const httplib::Request& req,
                           httplib::Response& res,
-                          const std::string& methods) const;
+                          const std::string& methods,
+                          bool modern_response = false) const;
 
     // The outcome of authorize_request: the auth decision plus the opaque
     // binding key the session will be bound to (empty when no auth handler is
@@ -1346,6 +1366,47 @@ private:
                                     const std::string& session_id) const;
     void reject_authorization(httplib::Response& res,
                               const auth_result& result) const;
+
+    // The legacy session-based half of handle_mcp_post, after the shared
+    // checks (auth, Content-Type, Accept, parsing) ran there.
+    void post_legacy(const httplib::Request& req, httplib::Response& res,
+                     const json& body, std::string session_id,
+                     const authorization& authorization);
+
+    // The 2026-07-28 half: stateless, header-validated, no Mcp-Session-Id.
+    void post_modern(const httplib::Request& req, httplib::Response& res,
+                     const json& body, const authorization& authorization);
+
+    // Which path a POST takes (see handle_mcp_post). refuse_initialize and
+    // header_required are the modern-era refusals of unmarked requests.
+    enum class post_path { legacy, modern, refuse_initialize, header_required };
+    post_path classify_post(const std::string& header_version, const json& body) const;
+
+    // One key per modern POST: stands in for the session id wherever the
+    // per-request bookkeeping is keyed. Never a valid session id.
+    static std::string modern_http_key(std::uint64_t n);
+
+    // The error response for a modern request whose _meta is malformed
+    // (missing clientCapabilities, bad clientInfo or logLevel); null json
+    // when the _meta is fine.
+    json modern_meta_error(const request& req, const json& meta) const;
+
+    // Scans a tool's input schema for x-mcp-header annotations: fills out
+    // and returns "" when every annotation is valid, else a reason.
+    static std::string scan_mirrored_params(const json& schema,
+                                            std::vector<mirrored_param>& out);
+
+    // Checks one mirrored argument of a tools/call against the request's
+    // Mcp-Param-* header; returns "" when they agree, else a reason.
+    static std::string check_mirrored_param(const httplib::Request& req,
+                                            const mirrored_param& param,
+                                            const json& arguments);
+
+    // True when a method handler is registered for the method.
+    bool has_method_handler(const std::string& method) const;
+
+    // Drops the legacy-only response headers a shared prologue set.
+    void make_response_modern(httplib::Response& res) const;
 
     // True when the session has no binding of its own, or its binding matches
     // the presented key. Caller must hold mutex_.
@@ -1372,7 +1433,8 @@ private:
     // Process a JSON-RPC request
     json process_request(const request& req,
                          const std::string& session_id,
-                         const std::string& remote_addr = "");
+                         const std::string& remote_addr = "",
+                         const std::string& principal = "");
 
     // Serve a request carrying the modern per-request _meta, statelessly:
     // no initialize gate, no session lookup and no session state. The
@@ -1382,7 +1444,8 @@ private:
     json serve_modern_request(const request& req,
                               const json& meta,
                               const std::string& session_id,
-                              const std::string& remote_addr);
+                              const std::string& remote_addr,
+                              const std::string& principal = "");
 
     // The finisher every modern result passes through: adds the resultType
     // default, merges the server info into _meta without clobbering anything
@@ -1427,7 +1490,8 @@ private:
     request_context make_modern_context(const request& req,
                                         const json& meta,
                                         const std::string& session_id,
-                                        const std::string& remote_addr) const;
+                                        const std::string& remote_addr,
+                                        const std::string& principal = "") const;
 
     // Adapt a legacy (params, session_id) handler onto the context form.
     static context_method_handler adapt_legacy(method_handler handler) {
