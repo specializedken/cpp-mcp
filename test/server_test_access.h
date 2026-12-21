@@ -34,6 +34,17 @@ struct server_test_access {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_dispatchers_.at(sid);
     }
+    // Socket timeout members: written once in the constructor, read-only
+    // afterwards, so no lock is needed here.
+    static unsigned int read_timeout_sec(server &srv) {
+        return srv.read_timeout_sec_;
+    }
+    static unsigned int write_timeout_sec(server &srv) {
+        return srv.write_timeout_sec_;
+    }
+    static unsigned int keep_alive_timeout_sec(server &srv) {
+        return srv.keep_alive_timeout_sec_;
+    }
     static json process(server &srv, const request &req, const std::string &sid) {
         return srv.process_request(req, sid);
     }

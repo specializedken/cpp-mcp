@@ -880,6 +880,9 @@ server::server(const server::configuration& conf)
     , max_json_depth_(conf.max_json_depth)
     , max_queued_http_requests_(conf.max_queued_http_requests)
     , http_thread_pool_size_(conf.http_thread_pool_size > 0 ? conf.http_thread_pool_size : 64)
+    , read_timeout_sec_(conf.read_timeout_sec)
+    , write_timeout_sec_(conf.write_timeout_sec)
+    , keep_alive_timeout_sec_(conf.keep_alive_timeout_sec)
 {
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -1035,6 +1038,15 @@ bool server::start(bool blocking) {
         setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #endif
     });
+
+    // Socket timeouts: httplib applies these per connection in its accept
+    // loop (SO_RCVTIMEO/SO_SNDTIMEO and select-based probes), so they must
+    // be in place before the listener starts. They bound slow-request holds
+    // and stalled-peer writes; healthy SSE streams are unaffected (see the
+    // configuration fields for the exact semantics).
+    http_server_->set_read_timeout(read_timeout_sec_);
+    http_server_->set_write_timeout(write_timeout_sec_);
+    http_server_->set_keep_alive_timeout(keep_alive_timeout_sec_);
 
     // Bind on THIS thread, so start() returns the bind outcome as a fact.
     //
@@ -1869,6 +1881,10 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     // Setup SSE response headers (set_chunked_content_provider sets Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    // Reverse proxies buffer text/event-stream by default, swallowing
+    // keepalives and delaying events until the buffer fills or the stream
+    // ends. This header turns proxy buffering off (nginx and friends).
+    res.set_header("X-Accel-Buffering", "no");
     
     // Create session-specific event dispatcher
     auto session_dispatcher = std::make_shared<event_dispatcher>();
@@ -2702,6 +2718,10 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
     // Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    // Reverse proxies buffer text/event-stream by default, swallowing
+    // keepalives and delaying events until the buffer fills or the stream
+    // ends. This header turns proxy buffering off (nginx and friends).
+    res.set_header("X-Accel-Buffering", "no");
 
     // Emit an initial SSE comment immediately so clients know the stream is
     // established before the first keepalive interval elapses.

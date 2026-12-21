@@ -24,6 +24,7 @@ set(TEST_SOURCES
     mcp_test.cpp
     mcp_lifecycle_test.cpp
     mcp_stdio_test.cpp
+    mcp_worker_hygiene_test.cpp
 )
 
 # Create test executable

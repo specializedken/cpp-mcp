@@ -501,6 +501,34 @@ public:
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
 
         /**
+         * Socket read timeout in seconds, applied to every connection in
+         * cpp-httplib's accept loop (SO_RCVTIMEO plus select-based probes).
+         * Bounds how long a client may take to deliver request bytes: a
+         * slow or trickling request is dropped instead of parking a worker
+         * forever. SSE GET streams send nothing after the request, so an
+         * idle stream is never cut by this. Note httplib implements these
+         * as select() timeouts, where 0 means "do not wait", not
+         * "unlimited" -- raise the value for slow links, do not zero it.
+         */
+        unsigned int read_timeout_sec{ 5 };
+
+        /**
+         * Socket write timeout in seconds (SO_SNDTIMEO plus select-based
+         * probes). Bites only when the peer stops reading AND the kernel
+         * send buffer is full, so healthy SSE streams are never cut by
+         * this, however small the value; a stalled peer is disconnected
+         * within this window instead of holding a worker indefinitely.
+         */
+        unsigned int write_timeout_sec{ 5 };
+
+        /**
+         * Keep-alive idle timeout in seconds: how long an idle keep-alive
+         * connection waits for the next request before being closed, and
+         * what clients see in the Keep-Alive response header.
+         */
+        unsigned int keep_alive_timeout_sec{ 5 };
+
+        /**
          * Origin allowlist (DNS-rebinding protection per spec 2025-11-25).
          * A request whose Origin header is not allowed is rejected with
          * HTTP 403 by the pre-routing gate. Requests without an Origin
@@ -1046,6 +1074,12 @@ private:
     // Number of httplib worker threads (set on http_server_->new_task_queue
     // before listen()).
     unsigned int http_thread_pool_size_ = 64;
+
+    // Socket timeouts, applied to httplib in start() before the listener
+    // starts (the accept loop reads them per connection).
+    unsigned int read_timeout_sec_ = 5;
+    unsigned int write_timeout_sec_ = 5;
+    unsigned int keep_alive_timeout_sec_ = 5;
 
     // Legacy HTTP+SSE transport (2024-11-05)
     void handle_sse(const httplib::Request& req, httplib::Response& res);
