@@ -65,6 +65,28 @@ std::string wire(const mcp::json& message) {
     return message.dump(-1, ' ', false, mcp::json::error_handler_t::replace);
 }
 
+// Methods that count against the concurrent-call cap: the ones that can run
+// long enough to occupy a worker. Everything else (tools/list, ping,
+// prompts/list, resources/list, notifications, ...) is cheap and never capped.
+bool is_capped_call_method(const std::string& method) {
+    return method == "tools/call" || method == "resources/read" ||
+           method == "prompts/get";
+}
+
+// Releases a concurrent-call slot when it goes out of scope, so every exit
+// path from handle_mcp_post (including an unexpected exception) gives the
+// slot back. process_request never throws, but the guard keeps the accounting
+// correct regardless.
+class call_slot_guard {
+public:
+    explicit call_slot_guard(std::atomic<size_t>& counter) : counter_(counter) {}
+    ~call_slot_guard() { counter_.fetch_sub(1, std::memory_order_release); }
+    call_slot_guard(const call_slot_guard&) = delete;
+    call_slot_guard& operator=(const call_slot_guard&) = delete;
+private:
+    std::atomic<size_t>& counter_;
+};
+
 // Splits a stdio byte stream into newline-delimited frames and enforces the
 // frame size limit: a line longer than max_frame is dropped whole and
 // reported once through on_oversize, so the next frame starts aligned. An
@@ -880,6 +902,10 @@ server::server(const server::configuration& conf)
     , max_json_depth_(conf.max_json_depth)
     , max_queued_http_requests_(conf.max_queued_http_requests)
     , http_thread_pool_size_(conf.http_thread_pool_size > 0 ? conf.http_thread_pool_size : 64)
+    , read_timeout_sec_(conf.read_timeout_sec)
+    , write_timeout_sec_(conf.write_timeout_sec)
+    , keep_alive_timeout_sec_(conf.keep_alive_timeout_sec)
+    , max_concurrent_calls_(conf.max_concurrent_calls)
 {
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -1035,6 +1061,24 @@ bool server::start(bool blocking) {
         setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #endif
     });
+
+    // Socket timeouts: httplib applies these per connection in its accept
+    // loop (SO_RCVTIMEO/SO_SNDTIMEO and select-based probes), so they must
+    // be in place before the listener starts. They bound slow-request holds
+    // and stalled-peer writes; healthy SSE streams are unaffected (see the
+    // configuration fields for the exact semantics).
+    http_server_->set_read_timeout(read_timeout_sec_);
+    http_server_->set_write_timeout(write_timeout_sec_);
+    http_server_->set_keep_alive_timeout(keep_alive_timeout_sec_);
+
+    // A cap at or above the worker count (or unlimited) lets admitted calls
+    // occupy every worker, which is exactly the starvation the cap exists to
+    // prevent. Warn once; do not refuse -- the host may have a reason.
+    if (max_concurrent_calls_ == 0 || max_concurrent_calls_ >= http_thread_pool_size_) {
+        LOG_WARNING("max_concurrent_calls (", max_concurrent_calls_,
+                    ") is not below http_thread_pool_size (", http_thread_pool_size_,
+                    "): slow calls can occupy every worker and starve other methods");
+    }
 
     // Bind on THIS thread, so start() returns the bind outcome as a fact.
     //
@@ -1869,6 +1913,10 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     // Setup SSE response headers (set_chunked_content_provider sets Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    // Reverse proxies buffer text/event-stream by default, swallowing
+    // keepalives and delaying events until the buffer fills or the stream
+    // ends. This header turns proxy buffering off (nginx and friends).
+    res.set_header("X-Accel-Buffering", "no");
     
     // Create session-specific event dispatcher
     auto session_dispatcher = std::make_shared<event_dispatcher>();
@@ -2435,6 +2483,23 @@ request server::parse_jsonrpc_message(const json& j) const {
     return req;
 }
 
+// Take a concurrent-call slot if the cap allows it. Exact CAS loop so the
+// counter never overshoots the cap: with N callers and a cap of C, exactly C
+// slots are taken and the rest are refused. max_concurrent_calls_ of 0 means
+// unlimited and is handled by the caller (no admission needed).
+bool server::try_acquire_call_slot() {
+    const size_t cap = max_concurrent_calls_;
+    size_t expected = concurrent_calls_.load(std::memory_order_acquire);
+    while (expected < cap) {
+        if (concurrent_calls_.compare_exchange_weak(
+                expected, expected + 1, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
     set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
 
@@ -2640,6 +2705,20 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     }
 
     // Non-initialize request with an id: process synchronously and return inline JSON.
+    // Capped methods take a concurrency slot first; a call over the cap is
+    // refused immediately instead of parking a worker for its whole run. The
+    // guard gives the slot back on every exit path below.
+    std::optional<call_slot_guard> slot;
+    if (is_capped_call_method(mcp_req.method) && max_concurrent_calls_ > 0) {
+        if (!try_acquire_call_slot()) {
+            res.set_header("Retry-After", "1");
+            set_jsonrpc_error(res, 503, request_id_or_null(body),
+                              error_code::internal_error, "Server busy");
+            return;
+        }
+        slot.emplace(concurrent_calls_);
+    }
+
     json result = process_request(mcp_req, session_id, req.remote_addr);
     res.set_header("Content-Type", "application/json");
     res.set_content(wire(result), "application/json");
@@ -2702,6 +2781,10 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
     // Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    // Reverse proxies buffer text/event-stream by default, swallowing
+    // keepalives and delaying events until the buffer fills or the stream
+    // ends. This header turns proxy buffering off (nginx and friends).
+    res.set_header("X-Accel-Buffering", "no");
 
     // Emit an initial SSE comment immediately so clients know the stream is
     // established before the first keepalive interval elapses.
@@ -3111,7 +3194,17 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
         }
         dispatcher = it->second;
     }
-    
+
+    deliver_jsonrpc(session_id, dispatcher, message);
+}
+
+// Delivery half of send_jsonrpc() with the dispatcher already resolved, so
+// broadcasts can snapshot targets under mutex_ and do all queue work outside
+// it. A stalled session then blocks only its own stream's writer, not the
+// dispatcher mutex shared by every session.
+void server::deliver_jsonrpc(const std::string& session_id,
+                             const std::shared_ptr<event_dispatcher>& dispatcher,
+                             const json& message) {
     // Confirm dispatcher is still valid
     if (!dispatcher || dispatcher->is_closed()) {
         LOG_WARNING("Cannot send to closed session: ", log_session(session_id));
@@ -3130,7 +3223,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     std::stringstream ss;
     ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
     bool result = dispatcher->send_event(ss.str());
-    
+
     if (!result) {
         LOG_ERROR("Failed to send message to session: ", log_session(session_id));
     }
@@ -3141,18 +3234,27 @@ void server::send_request(const std::string& session_id, const request& req) {
 }
 
 void server::broadcast_notification(const request& notification) {
-    std::vector<std::string> sessions;
+    // Snapshot targets under the lock; delivery happens outside it so one
+    // stalled session cannot hold up the others.
+    std::vector<std::pair<std::string, std::shared_ptr<event_dispatcher>>> targets;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& [sid, initialized] : session_initialized_) {
             if (initialized) {
-                sessions.push_back(sid);
+                auto it = session_dispatchers_.find(sid);
+                targets.emplace_back(
+                    sid, it != session_dispatchers_.end() ? it->second : nullptr);
             }
         }
     }
-    for (const auto& sid : sessions) {
+    const json message = notification.to_json();
+    for (auto& [sid, dispatcher] : targets) {
+        if (!dispatcher) {
+            LOG_ERROR("Session not found: ", log_session(sid));
+            continue;
+        }
         try {
-            send_jsonrpc(sid, notification.to_json());
+            deliver_jsonrpc(sid, dispatcher, message);
         } catch (...) {
             // Best-effort delivery; don't fail if one session is broken
         }
@@ -3192,17 +3294,51 @@ void server::send_log(const std::string& session_id, const std::string& level,
 }
 
 void server::broadcast_log(const std::string& level, const std::string& logger, const json& data) {
-    std::vector<std::string> sessions;
+    struct target {
+        std::string session_id;
+        std::shared_ptr<event_dispatcher> dispatcher;
+        int severity; // the session's configured log level, as syslog severity
+    };
+
+    // One locked pass snapshots sessions, their dispatchers and their log
+    // levels; filtering and delivery happen outside the lock, so a stalled
+    // session cannot hold up the others.
+    std::vector<target> targets;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& [sid, initialized] : session_initialized_) {
-            if (initialized) sessions.push_back(sid);
+            if (!initialized) {
+                continue;
+            }
+            target t;
+            t.session_id = sid;
+            auto it = session_dispatchers_.find(sid);
+            t.dispatcher = (it != session_dispatchers_.end()) ? it->second : nullptr;
+            auto lvl = session_log_levels_.find(sid);
+            t.severity = log_level_severity(
+                (lvl != session_log_levels_.end()) ? lvl->second : "warning");
+            targets.push_back(std::move(t));
         }
     }
-    for (const auto& sid : sessions) {
+
+    const int wanted = log_level_severity(level);
+    json params = {{"level", level}, {"logger", logger}, {"data", data}};
+    auto notif = request::create_notification("message");
+    notif.params = params;
+    const json message = notif.to_json();
+
+    for (auto& t : targets) {
+        if (wanted > t.severity) {
+            continue; // Level too verbose for this session
+        }
+        if (!t.dispatcher) {
+            LOG_ERROR("Session not found: ", log_session(t.session_id));
+            continue;
+        }
         try {
-            send_log(sid, level, logger, data);
-        } catch (...) {}
+            deliver_jsonrpc(t.session_id, t.dispatcher, message);
+        } catch (...) {
+        }
     }
 }
 

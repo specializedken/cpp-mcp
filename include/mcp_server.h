@@ -225,6 +225,26 @@ public:
 
     // stream 0 is a legacy SSE stream, which is the session itself: a
     // disconnect closes the dispatcher. Any other value is from attach_stream().
+    //
+    // Locking: wait_event() runs in two phases. Phase 1 holds m_ and decides
+    // what to write (a keepalive comment, or exactly one queued event popped
+    // into message_copy). Phase 2 releases m_ and does the socket write. The
+    // mutex never protected the socket — it protects queue_ state — so moving
+    // the writes out of the critical section is safe:
+    //   * Single writer: the chunked content provider runs on one httplib
+    //     worker per connection, so phase 2 is still single-writer per stream.
+    //   * Ordering: queue_ under m_ is the FIFO ordering point. A keepalive is
+    //     only written when the queue was empty at decision time, so events
+    //     enqueued afterwards are written by later wait_event() calls, after
+    //     the keepalive — never reordered, never lost.
+    //   * One-event-per-call: the pop stays under the lock, unchanged.
+    //   * Bounded queue and close_locked() semantics: untouched. The unlocked
+    //     failure paths use the public close() (takes the lock), exactly like
+    //     the event-write failure path below already does.
+    // Why this matters: a stalled peer used to block every send_event() and
+    // broadcast reaching this session while the keepalive write sat inside the
+    // lock. With write_timeout_sec raised above httplib's 5 s default, that
+    // in-lock window grows with the configured timeout.
     bool wait_event(
         httplib::DataSink* sink,
         const std::chrono::milliseconds& timeout = std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS),
@@ -235,7 +255,9 @@ public:
         const bool reconnectable = stream != 0;
         const auto superseded = [&] { return reconnectable && stream != stream_; };
 
+        // Phase 1: decide under the lock what to write.
         std::string message_copy;
+        bool write_keepalive = false;
         {
             std::unique_lock<std::mutex> lk(m_);
 
@@ -292,34 +314,36 @@ public:
             }
 
             if (!result) {
-                // Timeout — send an SSE keepalive comment to detect broken
-                // connections and keep intermediaries from closing the stream.
-                try {
-                    if (!sink->write(":\n\n", 3)) {
-                        if (!reconnectable) {
-                            close_locked();
-                        }
-                        return false;
-                    }
-                } catch (...) {
-                    if (!reconnectable) {
-                        close_locked();
-                    }
-                    return false;
-                }
-                return true;
-            }
-
-            // Pop exactly one event per wait_event call. The chunked content
-            // provider loops, so multiple queued events drain across
-            // successive calls in FIFO order.
-            if (!queue_.empty()) {
+                // Timeout with an empty queue — send an SSE keepalive comment
+                // to detect broken connections and keep intermediaries from
+                // closing the stream. Decided here, written outside the lock.
+                write_keepalive = true;
+            } else if (!queue_.empty()) {
+                // Pop exactly one event per wait_event call. The chunked content
+                // provider loops, so multiple queued events drain across
+                // successive calls in FIFO order.
                 message_copy = std::move(queue_.front());
                 queue_.pop_front();
             } else {
                 // closed_ was the signal; handled above.
                 return true;
             }
+        }
+
+        // Phase 2: write outside the lock (see the locking note above).
+        if (write_keepalive) {
+            bool keepalive_written = false;
+            try {
+                keepalive_written = sink->write(":\n\n", 3);
+            } catch (...) {
+            }
+            if (!keepalive_written) {
+                if (!reconnectable) {
+                    close();
+                }
+                return false;
+            }
+            return true;
         }
 
         bool written = false;
@@ -342,6 +366,10 @@ public:
         return false;
     }
 
+    // Queues only — never touches the socket. The stream writer (the
+    // chunked content provider inside wait_event) is the single writer for
+    // a session's connection and drains queue_ outside the lock, so a
+    // stalled socket never blocks producers here.
     bool send_event(const std::string& message) {
         if (closed_.load(std::memory_order_acquire) || message.empty()) {
             return false;
@@ -384,6 +412,13 @@ public:
 
     bool is_closed() const {
         return closed_.load(std::memory_order_acquire);
+    }
+
+    // Queued-but-unsent events. Diagnostics and tests: a stream whose
+    // consumer stalls shows a growing queue here.
+    size_t queue_size() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return queue_.size();
     }
 
     // Sleep for up to `timeout`, returning early if close() is called.
@@ -482,6 +517,18 @@ public:
         /** Maximum queued HTTP requests in cpp-httplib's task queue (0 = unlimited) */
         size_t max_queued_http_requests{ 128 };
 
+        /**
+         * Cap on the number of tools/call, resources/read and prompts/get
+         * requests that may run at the same time over Streamable HTTP. A call
+         * over the cap is refused immediately with 503 + Retry-After: 1 and a
+         * JSON-RPC error body keeping the request id, instead of parking an
+         * HTTP worker for its whole (possibly slow) run. Other methods are
+         * never capped. 0 means unlimited; start() warns when the cap is
+         * unlimited or not below http_thread_pool_size, because admitted calls
+         * can then occupy every worker and starve the uncapped methods.
+         */
+        unsigned int max_concurrent_calls{ 32 };
+
         /** Maximum HTTP request body size in bytes (0 = cpp-httplib compiled default) */
         size_t max_request_body_size{ 1024 * 1024 };
 
@@ -499,6 +546,34 @@ public:
 
         /** Inactive session timeout in seconds (0 = disabled) */
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
+
+        /**
+         * Socket read timeout in seconds, applied to every connection in
+         * cpp-httplib's accept loop (SO_RCVTIMEO plus select-based probes).
+         * Bounds how long a client may take to deliver request bytes: a
+         * slow or trickling request is dropped instead of parking a worker
+         * forever. SSE GET streams send nothing after the request, so an
+         * idle stream is never cut by this. Note httplib implements these
+         * as select() timeouts, where 0 means "do not wait", not
+         * "unlimited" -- raise the value for slow links, do not zero it.
+         */
+        unsigned int read_timeout_sec{ 5 };
+
+        /**
+         * Socket write timeout in seconds (SO_SNDTIMEO plus select-based
+         * probes). Bites only when the peer stops reading AND the kernel
+         * send buffer is full, so healthy SSE streams are never cut by
+         * this, however small the value; a stalled peer is disconnected
+         * within this window instead of holding a worker indefinitely.
+         */
+        unsigned int write_timeout_sec{ 5 };
+
+        /**
+         * Keep-alive idle timeout in seconds: how long an idle keep-alive
+         * connection waits for the next request before being closed, and
+         * what clients see in the Keep-Alive response header.
+         */
+        unsigned int keep_alive_timeout_sec{ 5 };
 
         /**
          * Origin allowlist (DNS-rebinding protection per spec 2025-11-25).
@@ -1047,6 +1122,23 @@ private:
     // before listen()).
     unsigned int http_thread_pool_size_ = 64;
 
+    // Socket timeouts, applied to httplib in start() before the listener
+    // starts (the accept loop reads them per connection).
+    unsigned int read_timeout_sec_ = 5;
+    unsigned int write_timeout_sec_ = 5;
+    unsigned int keep_alive_timeout_sec_ = 5;
+
+    // Concurrent-call cap: counts tools/call, resources/read and prompts/get
+    // requests running at the same time over Streamable HTTP. 0 = unlimited.
+    // The counter is only ever touched on the admission path in
+    // handle_mcp_post, so a stalled call holds its slot until it returns.
+    unsigned int max_concurrent_calls_ = 32;
+    std::atomic<size_t> concurrent_calls_{0};
+
+    // Try to take a concurrent-call slot. Returns true if one was taken; the
+    // caller must release it (see call_slot_guard in the .cpp) on every exit.
+    bool try_acquire_call_slot();
+
     // Legacy HTTP+SSE transport (2024-11-05)
     void handle_sse(const httplib::Request& req, httplib::Response& res);
     void handle_jsonrpc(const httplib::Request& req, httplib::Response& res);
@@ -1113,6 +1205,13 @@ private:
 
     // Send a JSON-RPC message to a client
     void send_jsonrpc(const std::string& session_id, const json& message);
+
+    // Delivery half of send_jsonrpc() with the dispatcher already resolved.
+    // Broadcasts snapshot (session, dispatcher) pairs under mutex_ and call
+    // this outside the lock, so one stalled session cannot hold up the others.
+    void deliver_jsonrpc(const std::string& session_id,
+                         const std::shared_ptr<event_dispatcher>& dispatcher,
+                         const json& message);
     
     // Process a JSON-RPC request
     json process_request(const request& req,
