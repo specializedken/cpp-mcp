@@ -366,6 +366,10 @@ public:
         return false;
     }
 
+    // Queues only — never touches the socket. The stream writer (the
+    // chunked content provider inside wait_event) is the single writer for
+    // a session's connection and drains queue_ outside the lock, so a
+    // stalled socket never blocks producers here.
     bool send_event(const std::string& message) {
         if (closed_.load(std::memory_order_acquire) || message.empty()) {
             return false;
