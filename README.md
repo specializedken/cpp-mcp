@@ -130,6 +130,10 @@ conf.max_request_body_size = 1024 * 1024;
 conf.max_json_depth = 64;      // refuse deeper nesting before parsing (0 = no limit)
 conf.max_queued_tasks = 1024;
 conf.max_queued_http_requests = 128;
+conf.max_concurrent_calls = 32;  // cap on concurrent tools/call etc.; 0 = unlimited
+conf.read_timeout_sec = 5;       // socket timeouts; these are httplib's effective defaults
+conf.write_timeout_sec = 5;
+conf.keep_alive_timeout_sec = 5;
 
 mcp::server srv(conf);
 srv.set_server_info("My Server", "1.0.0");
@@ -209,6 +213,12 @@ The server binds each session to the credentials that created it: later requests
 `max_queued_http_requests` bounds memory during overload. cpp-httplib closes newly accepted sockets once this queue is full, so clients may observe a connection reset rather than an HTTP 503 response. Set it to `0` only when an upstream proxy provides a suitable connection/backpressure limit.
 
 Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
+
+### Concurrency cap and socket timeouts
+
+`max_concurrent_calls` caps how many `tools/call`, `resources/read` and `prompts/get` requests may run at the same time (default 32; `0` means unlimited). A call that arrives over the cap is refused immediately with HTTP 503, a `Retry-After: 1` header and a JSON-RPC error body (`-32603 "Server busy"`) that keeps the request's id, so the client can retry. Other methods — `tools/list`, `ping`, notifications and the rest — are never capped. Keep the cap below `http_thread_pool_size`: each admitted call parks one HTTP worker for its whole run, so a cap at or above the worker count (or unlimited) lets slow calls occupy every worker and starve the uncapped methods; `start()` logs a warning when that happens. The cap bounds concurrency but does not move work off the worker threads — replies are synchronous JSON — so a busy server still needs enough workers for its cap plus its streams.
+
+`read_timeout_sec`, `write_timeout_sec` and `keep_alive_timeout_sec` (all default 5, the values cpp-httplib effectively runs with) bound socket lifetimes. The read timeout limits how long a request body may take to arrive (slow-request protection). The write timeout applies per write: it only bites a peer that has stopped reading with a full send buffer, so a healthy SSE stream — whose client reads — is not cut by it. The keep-alive timeout is how long an idle keep-alive connection waits for the next request. `0` is not "unlimited" for any of the three: cpp-httplib passes it to `select` as an immediate timeout.
 
 ### Stdio transport
 
