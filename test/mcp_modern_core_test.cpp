@@ -120,6 +120,7 @@ static const char* kVersionKey = "io.modelcontextprotocol/protocolVersion";
 static const char* kCapsKey = "io.modelcontextprotocol/clientCapabilities";
 static const char* kClientInfoKey = "io.modelcontextprotocol/clientInfo";
 static const char* kServerInfoKey = "io.modelcontextprotocol/serverInfo";
+static const char* kLogLevelKey = "io.modelcontextprotocol/logLevel";
 
 // A params object carrying a modern _meta: the required version key plus
 // the required capabilities ({} by default), merged with any extras.
@@ -904,5 +905,72 @@ TEST_F(ModernServerFixture, ServerInfoMergedNotClobbered) {
     ASSERT_TRUE(own_info.contains("result")) << own_info.dump();
     EXPECT_EQ(own_info["result"]["_meta"][kServerInfoKey]["name"], "HandlerServer");
     EXPECT_EQ(own_info["result"]["_meta"][kServerInfoKey]["version"], "9");
+}
+
+// ---------------------------------------------------------------------------
+// The per-request log level (stage 8)
+// ---------------------------------------------------------------------------
+
+TEST_F(ModernServerFixture, InvalidLogLevelRejected) {
+    srv_ = make_server();
+    run_stdio();
+
+    // The logging page: an invalid _meta logLevel is rejected with -32602.
+    // The accepted set is the eight syslog levels, the same one
+    // logging/setLevel validates.
+    json bad = modern_request(150, "server/discover", {{kLogLevelKey, "verbose"}});
+    json out = server_test_access::process(*srv_, request::from_json(bad), "");
+    ASSERT_TRUE(out.contains("error")) << out.dump();
+    EXPECT_EQ(out["error"]["code"], -32602);
+
+    // A level that is not even a string is the same rejection.
+    json numeric = modern_request(151, "server/discover", {{kLogLevelKey, 42}});
+    out = server_test_access::process(*srv_, request::from_json(numeric), "");
+    ASSERT_TRUE(out.contains("error")) << out.dump();
+    EXPECT_EQ(out["error"]["code"], -32602);
+
+    // A valid level passes validation and the request is served. What the
+    // handler then does with the level is tested end to end over stdio.
+    json good = modern_request(152, "server/discover", {{kLogLevelKey, "debug"}});
+    out = server_test_access::process(*srv_, request::from_json(good), "");
+    EXPECT_TRUE(out.contains("result")) << out.dump();
+}
+
+TEST_F(ModernServerFixture, LogLevelTriggersStreamedReply) {
+    srv_ = make_server();
+    run_stdio();
+
+    const std::string sse = "text/event-stream";
+    const std::string json_only = "application/json";
+
+    // A modern request carrying logLevel streams even without a progress
+    // token: its notifications/message ride the reply stream.
+    json modern_log = modern_request(160, "tools/list", {{kLogLevelKey, "debug"}});
+    EXPECT_TRUE(server_test_access::wants_streamed_reply(
+        *srv_, request::from_json(modern_log), sse));
+
+    // The Accept rule still applies: a client that did not ask for a stream
+    // stays inline.
+    EXPECT_FALSE(server_test_access::wants_streamed_reply(
+        *srv_, request::from_json(modern_log), json_only));
+
+    // A legacy request with a progress token still streams: unchanged.
+    json legacy_token = {{"jsonrpc", "2.0"}, {"id", 161}, {"method", "tools/call"},
+                         {"params", {{"name", "t"},
+                                     {"_meta", {{"progressToken", "p1"}}}}}};
+    EXPECT_TRUE(server_test_access::wants_streamed_reply(
+        *srv_, request::from_json(legacy_token), sse));
+
+    // Neither trigger: no stream.
+    json plain = modern_request(162, "tools/list");
+    EXPECT_FALSE(server_test_access::wants_streamed_reply(
+        *srv_, request::from_json(plain), sse));
+
+    // Under the legacy era, modern _meta never triggers anything.
+    srv_.reset();
+    srv_ = make_server(protocol_eras::legacy);
+    run_stdio();
+    EXPECT_FALSE(server_test_access::wants_streamed_reply(
+        *srv_, request::from_json(modern_log), sse));
 }
 #endif  // _WIN32

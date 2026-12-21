@@ -103,6 +103,19 @@ bool is_removed_modern_method(const std::string& method) {
     return std::find(removed.begin(), removed.end(), method) != removed.end();
 }
 
+// The eight syslog levels: the same set logging/setLevel validates, and the
+// set the logging page names for the modern _meta logLevel. Anything else
+// (including a non-string) is rejected with -32602.
+bool is_valid_log_level(const mcp::json& value) {
+    if (!value.is_string()) {
+        return false;
+    }
+    const std::string level = value.get<std::string>();
+    return level == "debug" || level == "info" || level == "notice" ||
+           level == "warning" || level == "error" || level == "critical" ||
+           level == "alert" || level == "emergency";
+}
+
 // Releases a concurrent-call slot when it goes out of scope, so every exit
 // path from handle_mcp_post (including an unexpected exception) gives the
 // slot back. process_request never throws, but the guard keeps the accounting
@@ -2834,7 +2847,18 @@ bool server::wants_streamed_reply(const request& req, const std::string& accept)
         return false;
     }
     const json& meta = req.params["_meta"];
-    return meta.contains("progressToken") && !meta["progressToken"].is_null();
+    if (meta.contains("progressToken") && !meta["progressToken"].is_null()) {
+        return true;
+    }
+    // A modern request that asked for logs at a level streams too, so its
+    // notifications/message can ride the reply stream (stage 8). The version
+    // itself is checked by the routing; an unsupported version simply makes
+    // the stream's final frame that error.
+    if (protocol_eras_ != protocol_eras::legacy && meta.contains(kMetaProtocolVersion) &&
+        meta.contains(kMetaLogLevel)) {
+        return true;
+    }
+    return false;
 }
 
 server::stream_route_result server::register_stream_route(
@@ -2850,12 +2874,18 @@ server::stream_route_result server::register_stream_route(
         return stream_route_result::stopping;
     }
     auto& routes = stream_routes_[session_id];
-    if (routes.count(token_key) != 0) {
-        // A second streamed request with a token already in flight must not
-        // steal or share the route.
-        return stream_route_result::duplicate_token;
+    // An empty token key means the request has no progress token (streaming
+    // was triggered by logLevel): it carries the log route only. Nothing
+    // looks an empty key up, and a bare key would collide with every other
+    // tokenless stream of the session.
+    if (!token_key.empty()) {
+        if (routes.count(token_key) != 0) {
+            // A second streamed request with a token already in flight must
+            // not steal or share the route.
+            return stream_route_result::duplicate_token;
+        }
+        routes[token_key] = stream;
     }
-    routes[token_key] = stream;
     // First request with this id keeps the log route; a colliding id is
     // refused by process_request's duplicate check anyway.
     routes.emplace(id_key, stream);
@@ -2870,7 +2900,9 @@ void server::unregister_stream_route(
     if (session == stream_routes_.end()) {
         return;
     }
-    session->second.erase(token_key);
+    if (!token_key.empty()) {
+        session->second.erase(token_key);
+    }
     // Only the owner of the id key removes it: a colliding request keeps
     // the route of the request that claimed it first.
     auto id_it = session->second.find(id_key);
@@ -2917,10 +2949,12 @@ void server::dispatch_streamed_call(const request& mcp_req,
     }
 
     // Route keys: "t:" + token for progress notifications, "i:" + request id
-    // for context logs. wants_streamed_reply() already validated the token.
-    std::string token_key = "t:";
+    // for context logs. A request without a progress token (streaming can be
+    // triggered by logLevel alone) gets no token route: a bare key would
+    // collide with every other tokenless stream of the session.
+    std::string token_key;
     if (mcp_req.params.contains("_meta") && mcp_req.params["_meta"].contains("progressToken")) {
-        token_key += mcp_req.params["_meta"]["progressToken"].dump();
+        token_key = "t:" + mcp_req.params["_meta"]["progressToken"].dump();
     }
     const std::string id_key = "i:" + mcp_req.id.dump();
     // The bare id as process_request keys in-flight tracking: the provider
@@ -3485,6 +3519,15 @@ json server::serve_modern_request(const request& req, const json& meta,
                    "Invalid _meta: clientInfo must be an object")
             .to_json();
     }
+    // The logging page: an invalid _meta logLevel is rejected with -32602
+    // rather than silently ignored, so the client learns its logs will not
+    // arrive.
+    if (meta.contains(kMetaLogLevel) && !is_valid_log_level(meta[kMetaLogLevel])) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Invalid _meta: logLevel must be one of the syslog levels")
+            .to_json();
+    }
     if (is_removed_modern_method(req.method)) {
         // The routing sends only requests here (notifications are answered
         // above); a removed method under modern answers -32601.
@@ -3668,8 +3711,13 @@ request_context server::make_modern_context(const request& req, const json& meta
         }
     }
     // principal stays empty: a modern request has no session binding.
-    // request_log_level stays empty until _meta carries a valid logLevel;
-    // the modern log machinery filters by it instead of the session level.
+    // The routing validated the logLevel already (a missing or invalid one
+    // never reaches a handler); when present, the modern log machinery
+    // filters by it instead of any session level, and sends nothing at all
+    // when it is absent.
+    if (meta.contains(kMetaLogLevel)) {
+        ctx.request_log_level = meta[kMetaLogLevel].get<std::string>();
+    }
     return ctx;
 }
 
@@ -4042,6 +4090,33 @@ bool server::is_cancelled(const json& request_id, const std::string& session_id)
 
 void server::send_log(const request_context& ctx, const std::string& level,
                       const std::string& logger, const json& data) {
+    // A modern request logs only when its _meta asked for logs: without a
+    // logLevel the server sends no notifications/message for that request
+    // at all, and a present one filters at exactly that level. The session
+    // level does not apply — a modern request belongs to no session.
+    if (ctx.modern_request) {
+        if (!ctx.request_log_level) {
+            return;
+        }
+        if (log_level_severity(level) > log_level_severity(*ctx.request_log_level)) {
+            return; // Below the level this request asked for
+        }
+        json params = {{"level", level}, {"logger", logger}, {"data", data}};
+        auto notif = request::create_notification("message");
+        notif.params = params;
+        // The request's own reply stream first — a streamed reply carries
+        // that request's logs — otherwise the transport the request arrived
+        // on (stdio writes the line straight out).
+        if (!ctx.request_id.is_null()) {
+            auto stream = find_stream_route(ctx.session_id, "i:" + ctx.request_id.dump());
+            if (stream) {
+                stream->send_event(sse_frame(notif.to_json()));
+                return;
+            }
+        }
+        send_jsonrpc(ctx.session_id, notif.to_json());
+        return;
+    }
     // A streamed request's context logs ride its POST reply stream, with
     // the same level filtering as the session form. The route key is the
     // request id, keyed exactly like in_flight_requests_.

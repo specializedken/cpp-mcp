@@ -807,6 +807,62 @@ TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
     EXPECT_EQ(0u, server_test_access::in_flight_entries(*srv_, "stdio"));
 }
 
+// A modern request reaches stdio with no initialize at all: discover answers
+// with the finished shape, and the per-request logLevel gates the
+// notifications/message the handler sends (stage 8).
+TEST_F(StdioTest, ModernDiscoverAndLogLevelOverStdio) {
+    server::configuration conf;
+    conf.name = "StdioTestServer";
+    conf.version = "1.0.0";
+    conf.threadpool_size = 2;
+    srv_ = std::make_unique<server>(conf);
+
+    srv_->register_method(
+        "modern/log",
+        [srv = srv_.get()](const json&, const request_context& ctx) -> json {
+            srv->send_log(ctx, "debug", "smoke", "hello");
+            return {{"ok", true}};
+        });
+
+    run_stdio();
+    // No handshake: a modern request stands on its own _meta.
+
+    // discover first, the way a dual-era stdio client probes.
+    write_frame(rpc_frame(50, "server/discover",
+                          {{"_meta",
+                            {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                             {"io.modelcontextprotocol/clientCapabilities", json::object()}}}}));
+    const json discover = read_frame();
+    EXPECT_EQ(50, discover.value("id", 0));
+    ASSERT_TRUE(discover.contains("result")) << discover.dump();
+    EXPECT_EQ("complete", discover["result"].value("resultType", ""));
+
+    // With logLevel, the request's log rides ahead of the result.
+    write_frame(rpc_frame(51, "modern/log",
+                          {{"_meta",
+                            {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                             {"io.modelcontextprotocol/clientCapabilities", json::object()},
+                             {"io.modelcontextprotocol/logLevel", "debug"}}}}));
+    const json logged = read_frame();
+    ASSERT_TRUE(logged.contains("method")) << logged.dump();
+    EXPECT_EQ("notifications/message", logged.value("method", ""));
+    EXPECT_EQ("debug", logged["params"].value("level", ""));
+    const json logged_res = read_frame();
+    EXPECT_EQ(51, logged_res.value("id", 0));
+    ASSERT_TRUE(logged_res.contains("result")) << logged_res.dump();
+
+    // Without logLevel the server sends nothing for the request: the first
+    // frame is the result, and nothing follows it.
+    write_frame(rpc_frame(52, "modern/log",
+                          {{"_meta",
+                            {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                             {"io.modelcontextprotocol/clientCapabilities", json::object()}}}}));
+    const json silent = read_frame();
+    EXPECT_EQ(52, silent.value("id", 0));
+    ASSERT_TRUE(silent.contains("result")) << silent.dump();
+    expect_quiet(300);
+}
+
 TEST_F(StdioTest, QueueFullAnswersBusy) {
     server::configuration conf;
     conf.name = "StdioTestServer";

@@ -71,6 +71,12 @@ struct server_test_access {
         auto it = srv.in_flight_requests_.find(sid);
         return it == srv.in_flight_requests_.end() ? 0 : it->second.size();
     }
+    // The streamed-reply decision point (P09), exposed for the stage 8
+    // logLevel trigger test.
+    static bool wants_streamed_reply(server &srv, const request &req,
+                                     const std::string &accept) {
+        return srv.wants_streamed_reply(req, accept);
+    }
     static bool wait_for_stop_completion(server &srv) {
         std::unique_lock<std::mutex> lock(srv.stop_mutex_);
         return srv.stop_cv_.wait_for(lock, std::chrono::seconds(3),

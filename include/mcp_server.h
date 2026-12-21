@@ -1286,9 +1286,9 @@ private:
     void handle_mcp_delete(const httplib::Request& req, httplib::Response& res);
 
     // True when this request's reply streams: params._meta carries a
-    // progressToken AND the client's Accept header accepts
-    // text/event-stream. This is the single decision point for the trigger;
-    // the modern logLevel trigger lands here when stage 8 arrives.
+    // progressToken, or the request is modern (the configured eras allow
+    // it) and carries a logLevel, AND the client's Accept header accepts
+    // text/event-stream. This is the single decision point for the trigger.
     bool wants_streamed_reply(const request& req, const std::string& accept) const;
 
     // Streamed half of handle_mcp_post's final branch: cap, route
