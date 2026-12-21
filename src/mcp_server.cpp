@@ -4095,7 +4095,18 @@ json server::process_request(const request& req,
     // Check if it is a notification
     if (req.is_notification()) {
         if (req.method == "notifications/initialized") {
-            set_session_initialized(session_id, true);
+            // The stdio pseudo-session exists before any client speaks, so
+            // the notification alone must not make the process legacy: that
+            // takes an answered initialize first. A modern-only server never
+            // answers one, so there the notification is always ignored.
+            if (session_id == stdio_session_id_ &&
+                (protocol_eras_ == protocol_eras::modern ||
+                 !session_has_client_info(session_id))) {
+                LOG_WARNING("stdio: ignoring notifications/initialized "
+                            "without a completed initialize");
+            } else {
+                set_session_initialized(session_id, true);
+            }
         } else if (req.method == "notifications/cancelled") {
             // Only a running request can be cancelled. Ignoring other ids
             // keeps a stream of cancels from growing memory without bound.
@@ -4668,6 +4679,21 @@ void server::deliver_jsonrpc(const std::string& session_id,
     // notifications go to the output fd as plain JSON lines, serialized as
     // whole lines so concurrent producers cannot interleave partial frames.
     if (session_id == stdio_session_id_) {
+        // Everything that arrives here is addressed to the session, not to
+        // a request. Only a legacy-initialized process may receive that: a
+        // modern client has no session, and the stdio page lists exactly
+        // three things the server may write (replies, notifications tied to
+        // an in-flight request, subscription notifications), none of which
+        // is a server request or an unsolicited notification. Request-scoped
+        // output takes stdio_write_request_scoped() instead.
+        if (!stdio_legacy_active()) {
+            LOG_WARNING("stdio: dropped a server-initiated ",
+                        message.contains("id") ? "request" : "notification",
+                        " (",
+                        log_safe(message.value("method", std::string())),
+                        "): the client has not initialized a legacy session");
+            return;
+        }
         stdio_write_line(wire(message));
         return;
     }
@@ -4807,8 +4833,10 @@ std::vector<std::string> server::get_active_sessions() const {
     return sessions;
 }
 
-void server::send_progress(const std::string& session_id, const json& progress_token,
-                           double progress, double total, const std::string& message) {
+// The notifications/progress message for one progress report, shared by the
+// session-id and context forms of send_progress.
+static json make_progress_message(const json& progress_token, double progress,
+                                  double total, const std::string& message) {
     json params = {
         {"progressToken", progress_token},
         {"progress", progress}
@@ -4821,7 +4849,13 @@ void server::send_progress(const std::string& session_id, const json& progress_t
     }
     auto notif = request::create_notification("progress");
     notif.params = params;
-    const json message_json = notif.to_json();
+    return notif.to_json();
+}
+
+void server::send_progress(const std::string& session_id, const json& progress_token,
+                           double progress, double total, const std::string& message) {
+    const json message_json =
+        make_progress_message(progress_token, progress, total, message);
 
     // A streamed request's progress rides its POST reply stream, not the
     // session's GET stream. A token with no live route (the request already
@@ -4879,6 +4913,10 @@ void server::send_log(const request_context& ctx, const std::string& level,
                 return;
             }
         }
+        if (ctx.session_id == stdio_session_id_) {
+            stdio_write_request_scoped(ctx.request_id, notif.to_json());
+            return;
+        }
         send_jsonrpc(ctx.session_id, notif.to_json());
         return;
     }
@@ -4903,6 +4941,13 @@ void server::send_log(const request_context& ctx, const std::string& level,
 
 void server::send_progress(const request_context& ctx, const json& progress_token,
                            double progress, double total, const std::string& message) {
+    if (ctx.modern_request && ctx.session_id == stdio_session_id_) {
+        // A modern stdio request's progress is tied to that request.
+        stdio_write_request_scoped(
+            ctx.request_id,
+            make_progress_message(progress_token, progress, total, message));
+        return;
+    }
     send_progress(ctx.session_id, progress_token, progress, total, message);
 }
 
@@ -5476,6 +5521,14 @@ void server::stdio_write_line(const std::string& payload) {
         LOG_ERROR("start_stdio: write failed: ", std::strerror(errno));
         return;
     }
+}
+
+bool server::stdio_legacy_active() const {
+    return is_session_initialized(stdio_session_id_);
+}
+
+void server::stdio_write_request_scoped(const json& request_id, const json& message) {
+    stdio_write_line(wire(message));
 }
 
 void server::stdio_write_error(const json& id, error_code code,

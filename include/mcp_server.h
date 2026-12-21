@@ -1543,6 +1543,13 @@ private:
     void stdio_handle_frame(const std::string& line);
     void stdio_write_line(const std::string& payload);
     void stdio_write_error(const json& id, error_code code, const std::string& message);
+    // True when the stdio process is a legacy-initialized session (the
+    // client answered initialize and sent notifications/initialized): the
+    // only state in which server requests and session-addressed
+    // notifications may be written to the client.
+    bool stdio_legacy_active() const;
+    // Writes a notification that belongs to one in-flight modern request.
+    void stdio_write_request_scoped(const json& request_id, const json& message);
     // Wakes the stdio reader so start_stdio() returns promptly on stop().
     void stdio_signal_stop();
     // True when another session may be admitted. The stdio pseudo-session is

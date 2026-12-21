@@ -10,6 +10,8 @@
 
 #include "stdio_test_fixture.h"
 
+#include <fcntl.h>
+
 #ifndef _WIN32
 
 namespace {
@@ -47,6 +49,42 @@ struct gate {
 struct gate_guard {
     gate& g;
     ~gate_guard() { g.open(); }
+};
+
+// Redirects fd 2 into a pipe for the lifetime of the object; the pipe is
+// read non-blocking, so drain() never waits.
+class stderr_capture {
+public:
+    stderr_capture() {
+        int fds[2];
+        if (pipe(fds) != 0) return;
+        saved_ = dup(2);
+        read_fd_ = fds[0];
+        ::fcntl(read_fd_, F_SETFL, ::fcntl(read_fd_, F_GETFL) | O_NONBLOCK);
+        dup2(fds[1], 2);
+        close(fds[1]);
+    }
+    ~stderr_capture() {
+        if (saved_ >= 0) {
+            dup2(saved_, 2);
+            close(saved_);
+        }
+        if (read_fd_ >= 0) close(read_fd_);
+    }
+    // Everything written to stderr since the last drain.
+    std::string drain() {
+        std::string out;
+        char buf[4096];
+        ssize_t n;
+        while (read_fd_ >= 0 && (n = ::read(read_fd_, buf, sizeof(buf))) > 0) {
+            out.append(buf, static_cast<size_t>(n));
+        }
+        return out;
+    }
+
+private:
+    int saved_ = -1;
+    int read_fd_ = -1;
 };
 
 class ModernStdioTest : public StdioTest {
@@ -312,6 +350,118 @@ TEST_F(ModernStdioTest, StdoutStaysCleanAtDebugInModernMode) {
     const json err = read_frame();
     EXPECT_EQ(-32601, err["error"].value("code", 0));
     expect_quiet(150);
+}
+
+// Decisions 2 and 3: a process that never initialized a legacy session gets
+// no server request and no session-addressed notification, whichever way
+// the server tries to send one. The same calls reach a legacy client.
+TEST_F(ModernStdioTest, NoServerRequestsOrUnsolicitedOutputToModernClient) {
+    srv_ = make_modern_server();
+    run_stdio();
+    wait_stdio_active();
+    write_frame(rpc_frame(1, "server/discover", modern_params()));
+    ASSERT_TRUE(read_frame().contains("result"));
+
+    auto fire = [this] {
+        request ping = request::create("ping");
+        ping.id = "s2c-1";
+        srv_->send_request("stdio", ping);
+        srv_->broadcast_notification(request::create_notification("tools/list_changed"));
+        srv_->broadcast_log("emergency", "test", json("unsolicited"));
+        srv_->send_log("stdio", "emergency", "test", json("session form"));
+        srv_->send_progress("stdio", "tok", 1, 2, "session form");
+    };
+
+    {
+        stderr_capture err;
+        fire();
+        expect_quiet(300);
+        const std::string logged = err.drain();
+        EXPECT_NE(std::string::npos, logged.find("dropped a server-initiated request"))
+            << logged;
+    }
+
+    // Handshake: the same five calls now reach the client. The two
+    // broadcasts and the session-form log/progress are notifications, the
+    // first is the request.
+    handshake();
+    write_frame(rpc_frame(2, "ping"));
+    ASSERT_TRUE(read_frame().contains("result"));
+    fire();
+    const json req = read_frame();
+    EXPECT_EQ("ping", req.value("method", ""));
+    EXPECT_EQ("s2c-1", req.value("id", ""));
+    EXPECT_EQ("notifications/tools/list_changed",
+              read_frame().value("method", "")) ;
+    EXPECT_EQ("notifications/message", read_frame().value("method", ""));
+    EXPECT_EQ("notifications/message", read_frame().value("method", ""));
+    EXPECT_EQ("notifications/progress", read_frame().value("method", ""));
+    expect_quiet(150);
+}
+
+// A handler on a modern request that uses the session-id forms writes
+// nothing (it has no request id to tie them to); the context forms still
+// reach the client.
+TEST_F(ModernStdioTest, ModernHandlerSessionFormsWriteNothingContextFormsWork) {
+    srv_ = make_modern_server();
+    auto probe = tool_builder("probe").with_description("Probe").build();
+    srv_->register_tool(probe, [srv = srv_.get()](const json&, const request_context& ctx) -> json {
+        srv->send_progress(ctx.session_id, "tok", 1, 2, "session form");
+        srv->send_log(ctx.session_id, "emergency", "probe", json("session form"));
+        srv->send_progress(ctx, "tok", 2, 2, "ctx form");
+        srv->send_log(ctx, "error", "probe", json("ctx form"));
+        return json::array({{{"type", "text"}, {"text", "ok"}}});
+    });
+    run_stdio();
+
+    write_frame(rpc_frame(1, "tools/call", modern_params({{"name", "probe"}}, "debug")));
+    const json progress = read_frame();
+    EXPECT_EQ("notifications/progress", progress.value("method", ""));
+    EXPECT_EQ("ctx form", progress["params"].value("message", ""));
+    const json log = read_frame();
+    EXPECT_EQ("notifications/message", log.value("method", ""));
+    EXPECT_EQ("ctx form", log["params"].value("data", ""));
+    const json res = read_frame();
+    EXPECT_EQ(1, res.value("id", 0));
+    EXPECT_TRUE(res.contains("result"));
+    expect_quiet(150);
+}
+
+// notifications/initialized alone does not make the process legacy: it
+// needs an answered initialize first, and under the modern era it never does.
+TEST_F(ModernStdioTest, StrayInitializedNotificationDoesNotMakeProcessLegacy) {
+    srv_ = make_modern_server();
+    run_stdio();
+    wait_stdio_active();
+
+    write_frame(notify_frame("notifications/initialized"));
+    write_frame(rpc_frame(1, "tools/list", modern_params()));
+    const json list = read_frame();
+    ASSERT_TRUE(list.contains("result")) << list.dump();
+    EXPECT_EQ("complete", list["result"].value("resultType", ""))
+        << "the process must still serve modern requests statelessly";
+    EXPECT_TRUE(srv_->get_active_sessions().empty());
+    srv_->broadcast_notification(request::create_notification("tools/list_changed"));
+    expect_quiet(300);
+}
+
+TEST_F(ModernStdioTest, ModernEraIgnoresInitializedNotificationAfterRefusedInitialize) {
+    srv_ = make_modern_server(protocol_eras::modern);
+    run_stdio();
+    wait_stdio_active();
+
+    write_frame(initialize_frame(1));
+    ASSERT_TRUE(read_frame().contains("error"));
+    write_frame(notify_frame("notifications/initialized"));
+    write_frame(rpc_frame(2, "tools/list", modern_params()));
+    const json list = read_frame();
+    ASSERT_TRUE(list.contains("result")) << list.dump();
+    EXPECT_EQ("complete", list["result"].value("resultType", ""));
+    EXPECT_TRUE(srv_->get_active_sessions().empty());
+    request ping = request::create("ping");
+    ping.id = "s2c";
+    srv_->send_request("stdio", ping);
+    expect_quiet(300);
 }
 
 } // namespace

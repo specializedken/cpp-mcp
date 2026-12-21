@@ -202,8 +202,18 @@ protected:
         pfd.revents = 0;
         const int rc = ::poll(&pfd, 1, ms);
         if (rc > 0) {
+            // Drain without ever blocking: the read end is blocking, so
+            // each round polls with a zero timeout first.
             char buf[4096];
-            while (::read(out_pipe_[0], buf, sizeof(buf)) > 0) {
+            for (;;) {
+                struct pollfd again;
+                again.fd = out_pipe_[0];
+                again.events = POLLIN;
+                again.revents = 0;
+                if (::poll(&again, 1, 0) <= 0 ||
+                    ::read(out_pipe_[0], buf, sizeof(buf)) <= 0) {
+                    break;
+                }
             }
             ADD_FAILURE() << "unexpected stdio output within " << ms << "ms";
         } else if (rc < 0 && errno != EINTR) {
