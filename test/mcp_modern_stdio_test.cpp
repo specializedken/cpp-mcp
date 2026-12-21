@@ -12,6 +12,8 @@
 
 #include <fcntl.h>
 
+#include <set>
+
 #ifndef _WIN32
 
 namespace {
@@ -45,10 +47,6 @@ struct gate {
     bool wait(int ms) const {
         return f.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
     }
-};
-struct gate_guard {
-    gate& g;
-    ~gate_guard() { g.open(); }
 };
 
 // Redirects fd 2 into a pipe for the lifetime of the object; the pipe is
@@ -89,6 +87,36 @@ private:
 
 class ModernStdioTest : public StdioTest {
 protected:
+    // Handler gates and flags live in the fixture, which outlives the worker
+    // threads: TearDown opens the gate first, then stops the server.
+    void TearDown() override {
+        hold_.open();
+        StdioTest::TearDown();
+    }
+    // The reader handles notifications inline, but the test only knows it
+    // has done so once the effect is visible: wait (2 s, polling) until the
+    // cancel has landed on the pending record of request `id`.
+    void wait_cancel_landed(int id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!server_test_access::stdio_pending_cancelled(*srv_, json(id).dump())) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                ADD_FAILURE() << "the cancel for request " << id << " never landed";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    void wait_started() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!started_ && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(started_.load()) << "request 1 never started";
+    }
+    gate hold_;
+    std::atomic<bool> started_{false};
+    std::atomic<bool> ran_{false};
+
     std::unique_ptr<server> make_modern_server(protocol_eras era = protocol_eras::both,
                                                size_t pool = 4) {
         server::configuration conf;
@@ -241,11 +269,9 @@ TEST_F(ModernStdioTest, LegacyEraDiscoverProbeGetsLegacyAnswer) {
 // reply carries its own id.
 TEST_F(ModernStdioTest, InterleavedModernRequestsReplyByCompletion) {
     srv_ = make_modern_server();
-    gate slow_gate;
-    gate_guard guard{slow_gate};
     auto slow = tool_builder("slow").with_description("Slow").build();
-    srv_->register_tool(slow, [&slow_gate](const json&, const std::string&) -> json {
-        slow_gate.wait(4000);
+    srv_->register_tool(slow, [this](const json&, const std::string&) -> json {
+        hold_.wait(4000);
         return json::array({{{"type", "text"}, {"text", "slow-done"}}});
     });
     run_stdio();
@@ -258,7 +284,7 @@ TEST_F(ModernStdioTest, InterleavedModernRequestsReplyByCompletion) {
     ASSERT_TRUE(first.contains("result"));
     EXPECT_TRUE(first["result"].contains("tools"));
 
-    slow_gate.open();
+    hold_.open();
     const json second = read_frame();
     EXPECT_EQ(1, second.value("id", 0)) << second.dump();
     ASSERT_TRUE(second.contains("result"));
@@ -270,23 +296,20 @@ TEST_F(ModernStdioTest, InterleavedModernRequestsReplyByCompletion) {
 // free again once the reply is out.
 TEST_F(ModernStdioTest, DuplicateIdRefusedWhileRunningAndReusedAfter) {
     srv_ = make_modern_server();
-    gate hold;
-    gate_guard guard{hold};
-    std::atomic<bool> started{false};
     auto slow = tool_builder("slow").with_description("Slow").build();
-    srv_->register_tool(slow, [&](const json&, const std::string&) -> json {
-        started = true;
-        hold.wait(4000);
+    srv_->register_tool(slow, [this](const json&, const std::string&) -> json {
+        started_ = true;
+        hold_.wait(4000);
         return json::array({{{"type", "text"}, {"text", "slow-done"}}});
     });
     run_stdio();
 
     write_frame(rpc_frame(7, "tools/call", modern_params({{"name", "slow"}})));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!started && std::chrono::steady_clock::now() < deadline) {
+    while (!started_ && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    ASSERT_TRUE(started.load());
+    ASSERT_TRUE(started_.load());
 
     write_frame(rpc_frame(7, "tools/list", modern_params()));
     const json dup = read_frame();
@@ -294,7 +317,7 @@ TEST_F(ModernStdioTest, DuplicateIdRefusedWhileRunningAndReusedAfter) {
     ASSERT_TRUE(dup.contains("error")) << dup.dump();
     EXPECT_EQ(-32600, dup["error"].value("code", 0));
 
-    hold.open();
+    hold_.open();
     const json done = read_frame();
     EXPECT_EQ(7, done.value("id", 0));
     ASSERT_TRUE(done.contains("result")) << done.dump();
@@ -462,6 +485,208 @@ TEST_F(ModernStdioTest, ModernEraIgnoresInitializedNotificationAfterRefusedIniti
     ping.id = "s2c";
     srv_->send_request("stdio", ping);
     expect_quiet(300);
+}
+
+// Decision 4: after the client cancels a modern request, nothing more is
+// written for it: no progress, no log, no reply. `early` cancels before the
+// handler has emitted anything.
+class CancelFixture : public ModernStdioTest {
+protected:
+    void install(bool early) {
+        srv_ = make_modern_server(protocol_eras::both, 2);
+        started_seen_ = started_.get_future().share();
+        finished_seen_ = finished_.get_future().share();
+        srv_->register_method(
+            "modern/work",
+            [this, early](const json&, const request_context& ctx) -> json {
+                if (!early) {
+                    srv_->send_progress(ctx, "tok", 1, 3, "before");
+                    srv_->send_log(ctx, "error", "work", json("before"));
+                }
+                started_.set_value();
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                while (!srv_->is_cancelled(ctx) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                saw_cancel_ = srv_->is_cancelled(ctx);
+                // Everything below is after the cancel.
+                srv_->send_progress(ctx, "tok", 2, 3, "after");
+                srv_->send_log(ctx, "error", "work", json("after"));
+                srv_->send_log(ctx.session_id, "error", "work", json("after, session form"));
+                finished_.set_value();
+                return {{"done", true}};
+            });
+    }
+    std::promise<void> started_, finished_;
+    std::shared_future<void> started_seen_, finished_seen_;
+    std::atomic<bool> saw_cancel_{false};
+};
+
+TEST_F(CancelFixture, CancelledModernRequestSendsNothingFurther) {
+    install(false);
+    run_stdio();
+    write_frame(rpc_frame(9, "modern/work", modern_params(json::object(), "debug")));
+    ASSERT_EQ(std::future_status::ready, started_seen_.wait_for(std::chrono::seconds(2)));
+
+    EXPECT_EQ("notifications/progress", read_frame().value("method", ""));
+    EXPECT_EQ("notifications/message", read_frame().value("method", ""));
+
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 9}}));
+    ASSERT_EQ(std::future_status::ready, finished_seen_.wait_for(std::chrono::seconds(4)));
+    EXPECT_TRUE(saw_cancel_.load());
+    expect_quiet(400);  // no progress, no log, no response
+    EXPECT_EQ(0u, server_test_access::in_flight_total(*srv_));
+    EXPECT_EQ(0u, server_test_access::stdio_pending_total(*srv_));
+
+    // The id is reusable and the process unharmed.
+    write_frame(rpc_frame(9, "tools/list", modern_params()));
+    const json again = read_frame();
+    EXPECT_EQ(9, again.value("id", 0));
+    EXPECT_TRUE(again.contains("result")) << again.dump();
+}
+
+TEST_F(CancelFixture, CancelBeforeAnyOutputSendsNothing) {
+    install(true);
+    run_stdio();
+    write_frame(rpc_frame(9, "modern/work", modern_params(json::object(), "debug")));
+    ASSERT_EQ(std::future_status::ready, started_seen_.wait_for(std::chrono::seconds(2)));
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 9}}));
+    ASSERT_EQ(std::future_status::ready, finished_seen_.wait_for(std::chrono::seconds(4)));
+    expect_quiet(400);
+}
+
+// A cancel for an id nobody is running is ignored, and a completed request
+// still gets its reply when the cancel arrives late.
+TEST_F(ModernStdioTest, CancelForUnknownOrFinishedRequestIsIgnored) {
+    srv_ = make_modern_server();
+    run_stdio();
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 999}}));
+    write_frame(rpc_frame(1, "tools/list", modern_params()));
+    ASSERT_TRUE(read_frame().contains("result"));
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 1}}));
+    write_frame(rpc_frame(2, "tools/list", modern_params()));
+    const json second = read_frame();
+    EXPECT_EQ(2, second.value("id", 0));
+    EXPECT_TRUE(second.contains("result"));
+    expect_quiet(150);
+    EXPECT_EQ(0u, server_test_access::stdio_pending_total(*srv_));
+}
+
+// A request still waiting in the pool queue is cancelled too: the handler
+// never runs and nothing is written for it. A legacy request in the same
+// spot still runs and replies, but sees the cancel.
+TEST_F(ModernStdioTest, CancelBeforeStartDropsQueuedRequest) {
+    srv_ = make_modern_server(protocol_eras::both, 1);
+    srv_->register_method("modern/hold", [this](const json&, const request_context&) -> json {
+        started_ = true;
+        hold_.wait(4000);
+        return {{"held", true}};
+    });
+    srv_->register_method("modern/queued", [this](const json&, const request_context&) -> json {
+        ran_ = true;
+        return {{"queued", true}};
+    });
+    run_stdio();
+    write_frame(rpc_frame(1, "modern/hold", modern_params()));
+    wait_started();  // request 1 holds the only worker, so 2 is truly queued
+    write_frame(rpc_frame(2, "modern/queued", modern_params()));
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 2}}));
+    wait_cancel_landed(2);
+    // Replies are written by the single worker, in order, after the gate.
+    hold_.open();
+    const json first = read_frame();
+    EXPECT_EQ(1, first.value("id", 0));
+    expect_quiet(400);
+    EXPECT_FALSE(ran_.load());
+    EXPECT_EQ(0u, server_test_access::stdio_pending_total(*srv_));
+    EXPECT_EQ(0u, server_test_access::in_flight_total(*srv_));
+}
+
+TEST_F(ModernStdioTest, CancelBeforeStartIsNotLostForLegacyRequests) {
+    srv_ = make_modern_server(protocol_eras::both, 1);
+    auto holder = tool_builder("hold").with_description("Hold").build();
+    srv_->register_tool(holder, [this](const json&, const std::string&) -> json {
+        started_ = true;
+        hold_.wait(4000);
+        return json::array({{{"type", "text"}, {"text", "held"}}});
+    });
+    auto watch = tool_builder("watch").with_description("Watch").build();
+    srv_->register_tool(watch, [srv = srv_.get()](const json&, const std::string& sid) -> json {
+        return json::array({{{"type", "text"},
+                             {"text", srv->is_cancelled(json(2), sid) ? "cancelled" : "not-cancelled"}}});
+    });
+    run_stdio();
+    handshake();
+    write_frame(rpc_frame(1, "tools/call", {{"name", "hold"}}));
+    wait_started();
+    write_frame(rpc_frame(2, "tools/call", {{"name", "watch"}}));
+    write_frame(notify_frame("notifications/cancelled", {{"requestId", 2}}));
+    wait_cancel_landed(2);
+    hold_.open();
+    EXPECT_EQ(1, read_frame().value("id", 0));
+    const json second = read_frame();
+    EXPECT_EQ(2, second.value("id", 0));
+    ASSERT_TRUE(second.contains("result")) << second.dump();  // legacy still replies
+    EXPECT_EQ("cancelled", second["result"]["content"][0].value("text", ""));
+}
+
+// An id is in flight from the moment it is read: a duplicate of a queued
+// request is refused at once, whichever era either request belongs to.
+TEST_F(ModernStdioTest, DuplicateIdRefusedWhileQueued) {
+    srv_ = make_modern_server(protocol_eras::both, 1);
+    srv_->register_method("modern/hold", [this](const json&, const request_context&) -> json {
+        hold_.wait(4000);
+        return {{"held", true}};
+    });
+    run_stdio();
+    write_frame(rpc_frame(1, "modern/hold", modern_params()));
+    write_frame(rpc_frame(2, "tools/list", modern_params()));  // queued behind 1
+    write_frame(rpc_frame(2, "tools/list", modern_params()));  // duplicate of the queued one
+    const json dup = read_frame();
+    EXPECT_EQ(2, dup.value("id", 0));
+    ASSERT_TRUE(dup.contains("error")) << dup.dump();
+    EXPECT_EQ(-32600, dup["error"].value("code", 0));
+    write_frame(rpc_frame(1, "ping"));  // a legacy-shaped request reusing a running id
+    const json dup2 = read_frame();
+    EXPECT_EQ(1, dup2.value("id", 0));
+    ASSERT_TRUE(dup2.contains("error")) << dup2.dump();
+
+    hold_.open();
+    const json a = read_frame();
+    const json b = read_frame();
+    std::set<int> ids = {a.value("id", 0), b.value("id", 0)};
+    EXPECT_EQ((std::set<int>{1, 2}), ids);
+    EXPECT_TRUE(a.contains("result") && b.contains("result"));
+}
+
+// The client must not answer, and the server asked nothing: the response is
+// ignored with a stderr warning while the process is not legacy. A legacy
+// session legitimately answers sampling and roots requests: no warning there.
+TEST_F(ModernStdioTest, ClientResponseIsIgnoredWithWarning) {
+    srv_ = make_modern_server();
+    run_stdio();
+    wait_stdio_active();
+    {
+        stderr_capture err;
+        write_frame({{"jsonrpc", "2.0"}, {"id", 5}, {"result", json::object()}});
+        write_frame({{"jsonrpc", "2.0"}, {"id", 6},
+                     {"error", {{"code", -32601}, {"message", "no"}}}});
+        expect_quiet(300);
+        const std::string logged = err.drain();
+        EXPECT_NE(std::string::npos, logged.find("ignoring a JSON-RPC response")) << logged;
+    }
+    write_frame(rpc_frame(1, "tools/list", modern_params()));
+    EXPECT_TRUE(read_frame().contains("result"));
+
+    handshake();
+    {
+        stderr_capture err;
+        write_frame({{"jsonrpc", "2.0"}, {"id", 7}, {"result", json::object()}});
+        expect_quiet(300);
+        EXPECT_EQ(std::string::npos, err.drain().find("ignoring a JSON-RPC response"));
+    }
 }
 
 } // namespace

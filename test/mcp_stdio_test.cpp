@@ -526,7 +526,9 @@ TEST_F(StdioTest, CancellationReachesTheHandler) {
 
 // A modern request needs no initialize, yet it keeps the in-flight
 // bookkeeping: notifications/cancelled reaches it exactly like a legacy
-// request, and the entry is gone once the handler returns.
+// request, and the entry is gone once the handler returns. The stdio page
+// forbids any further message for a cancelled request, so there is no reply:
+// the handler reports what it saw through a promise instead.
 TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
     server::configuration conf;
     conf.name = "StdioTestServer";
@@ -536,9 +538,11 @@ TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
 
     auto started = std::make_shared<std::promise<void>>();
     auto started_seen = started->get_future().share();
+    auto saw_cancel = std::make_shared<std::promise<bool>>();
+    auto saw_cancel_seen = saw_cancel->get_future().share();
     srv_->register_method(
         "modern/wait",
-        [srv = srv_.get(), started](const json&, const request_context& ctx) -> json {
+        [srv = srv_.get(), started, saw_cancel](const json&, const request_context& ctx) -> json {
             // in_flight is registered before the handler runs, so once
             // started is set the cancel can land. Poll with a bound.
             started->set_value();
@@ -548,7 +552,8 @@ TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
                    std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            return {{"saw_cancel", srv->is_cancelled(ctx)}};
+            saw_cancel->set_value(srv->is_cancelled(ctx));
+            return json::object();
         });
 
     run_stdio();
@@ -562,11 +567,11 @@ TEST_F(StdioTest, ModernRequestIsCancellableOverStdio) {
         << "the modern handler never started";
 
     write_frame(notify_frame("notifications/cancelled", {{"requestId", 42}}));
-    const json res = read_frame();
-    EXPECT_EQ(42, res.value("id", 0));
-    ASSERT_TRUE(res.contains("result")) << res.dump();
-    EXPECT_TRUE(res["result"].value("saw_cancel", false));
+    ASSERT_EQ(std::future_status::ready, saw_cancel_seen.wait_for(std::chrono::seconds(3)));
+    EXPECT_TRUE(saw_cancel_seen.get());
+    expect_quiet(300);  // no reply for a cancelled modern request
     EXPECT_EQ(0u, server_test_access::in_flight_entries(*srv_, "stdio"));
+    EXPECT_EQ(0u, server_test_access::stdio_pending_total(*srv_));
 }
 
 // A modern request reaches stdio with no initialize at all: discover answers

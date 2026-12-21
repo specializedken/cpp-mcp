@@ -1430,11 +1430,15 @@ private:
     // (default "warning"). Shared by send_log()'s two forms.
     bool log_level_allowed(const std::string& session_id, const std::string& level) const;
     
-    // Process a JSON-RPC request
+    // Process a JSON-RPC request. A transport that must not send a reply for
+    // a cancelled request (stdio, for modern requests) passes reply_suppressed:
+    // it is set when the request was cancelled by the time its handler
+    // returned, and the transport then writes nothing. HTTP passes nothing.
     json process_request(const request& req,
                          const std::string& session_id,
                          const std::string& remote_addr = "",
-                         const std::string& principal = "");
+                         const std::string& principal = "",
+                         bool* reply_suppressed = nullptr);
 
     // Serve a request carrying the modern per-request _meta, statelessly:
     // no initialize gate, no session lookup and no session state. The
@@ -1445,7 +1449,8 @@ private:
                               const json& meta,
                               const std::string& session_id,
                               const std::string& remote_addr,
-                              const std::string& principal = "");
+                              const std::string& principal = "",
+                              bool* reply_suppressed = nullptr);
 
     // The finisher every modern result passes through: adds the resultType
     // default, merges the server info into _meta without clobbering anything
@@ -1550,6 +1555,14 @@ private:
     bool stdio_legacy_active() const;
     // Writes a notification that belongs to one in-flight modern request.
     void stdio_write_request_scoped(const json& request_id, const json& message);
+    // True when a cancel already landed for this stdio request while it was
+    // queued. Caller holds mutex_.
+    bool stdio_pre_cancelled(const std::string& session_id,
+                             const std::string& rid) const;
+    // Stdio requests read and not yet completed (queued or running), keyed
+    // by request id; the value is "cancelled". Bounded by the queue size
+    // plus the running tasks. Guarded by mutex_.
+    std::map<std::string, bool> stdio_pending_;
     // Wakes the stdio reader so start_stdio() returns promptly on stop().
     void stdio_signal_stop();
     // True when another session may be admitted. The stdio pseudo-session is
