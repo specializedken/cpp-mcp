@@ -388,6 +388,8 @@ srv_conf.protocol_eras = mcp::protocol_eras::both;  // default
 - `legacy`: the modern path is off; requests carrying modern `_meta` fall
   back to the legacy rules.
 
+How the modern path works over HTTP is described in the next section.
+
 Every modern result carries `resultType` (default `"complete"`) and
 `_meta["io.modelcontextprotocol/serverInfo"]`. The six cacheable methods —
 `server/discover`, `tools/list`, `prompts/list`, `resources/list`,
@@ -409,6 +411,86 @@ speaks.
 Under modern requests, logs ride only when the request's `_meta` carries a
 `logLevel`: that level filters them, and its absence means the server sends
 no `notifications/message` for that request.
+
+### Modern Streamable HTTP (2026-07-28)
+
+With `protocol_eras` set to `both` (default) or `modern`, a POST to `/mcp`
+is served statelessly when it is a modern request: no `initialize`, no
+`Mcp-Session-Id`. Nothing is minted, echoed or kept between requests; a
+session id sent on a modern request is ignored, and a legacy session it
+names is never read or touched.
+
+A POST is modern when its `MCP-Protocol-Version` header or its
+`_meta["io.modelcontextprotocol/protocolVersion"]` names a 2026-07-28
+version. Other POSTs keep the legacy rules (under `both`), and `initialize`
+always stays legacy under `both`. Under `modern` every POST must be modern:
+a missing version header is `-32020`, and `initialize` gets `404` / `-32601`
+with `error.data.supported`.
+
+A modern request must carry:
+
+| Header | Must equal |
+|--------|------------|
+| `MCP-Protocol-Version` | the `_meta` protocol version |
+| `Mcp-Method` | `method` |
+| `Mcp-Name` | `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) |
+| `Accept` | lists `application/json` and `text/event-stream` (unless `require_accept_header` is off) |
+
+Header names are case-insensitive, values are not. A value that is not plain
+ASCII (or has leading or trailing whitespace, or looks like the sentinel) is
+sent as `=?base64?<Base64 of the UTF-8 value>?=`. Header values are compared
+exactly as sent: the vendored httplib no longer percent-decodes `mcp-*`
+headers. A repeated mirrored header is refused. A notification needs only
+the version header and gets `202` with no body.
+
+Status mapping:
+
+| Situation | Status | Code |
+|-----------|--------|------|
+| header or version mismatch, missing header, bad characters | 400 | `-32020` |
+| missing client capability | 400 | `-32021` |
+| unsupported protocol version | 400 | `-32022` |
+| malformed `_meta` (checked before dispatch) | 400 | `-32602` |
+| unknown or removed method (a notification too, without an id) | 404 | `-32601` |
+| concurrency cap | 503 + `Retry-After` | `-32603` |
+| everything a handler produces, errors included | 200 | as produced |
+
+Streamed replies (a progress token, or a `logLevel` with an `Accept` that
+allows `text/event-stream`) work as described above, and closing the stream
+cancels the request. Every modern POST has its own transport key, so two
+clients may use the same JSON-RPC `id`. `request_context::principal` is the
+principal of that request's own authentication, `has_session()` is false,
+and `session_id` holds the transport key.
+
+`GET /mcp` and `DELETE /mcp` answer `405` with `Allow: POST, OPTIONS` under
+`modern`; under `both` they serve legacy sessions only.
+
+#### Mirroring arguments into headers
+
+Mark a tool's input property with `x-mcp-header` to have clients copy its
+value into an `Mcp-Param-<Name>` header, so gateways can route on it:
+
+```cpp
+mcp::tool t;
+t.name = "execute_sql";
+t.parameters_schema = {
+    {"type", "object"},
+    {"properties", {{"region", {{"type", "string"}, {"x-mcp-header", "Region"}}},
+                    {"query", {{"type", "string"}}}}}};
+srv.register_tool(t, handler);
+```
+
+When the argument has a value the header is required and must match it;
+integers compare numerically; with a `null` or absent value the header must
+not be sent. `register_tool` throws `std::invalid_argument` for an
+annotation that is not a valid header token, a name used twice
+(case-insensitively), a type other than string, integer or boolean (a type
+array with exactly one of them plus `null` is fine) or a property not
+reachable through a chain of `properties` keys.
+
+Browser clients: the preflight echoes the requested headers that are in the
+allowed set, which includes `Mcp-Method`, `Mcp-Name` and the `Mcp-Param-*`
+names of the registered tools. Modern responses expose only `Retry-After`.
 
 ### Server-to-Client Notifications
 
