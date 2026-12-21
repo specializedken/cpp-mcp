@@ -276,6 +276,10 @@ moves the same facts into per-request `_meta`; handlers written against
 `request_context` will not need to change when that path is added, while
 `(params, session_id)` handlers stay supported as adapters.
 
+When a detailed auth handler is configured, the context also carries the
+session's `principal` — the identity reported at bind time — and it stays
+empty for token-bound or unauthenticated sessions.
+
 ### Registering Prompts
 
 ```cpp

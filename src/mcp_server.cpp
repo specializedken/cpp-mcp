@@ -3290,6 +3290,7 @@ request_context server::make_request_context(const request& req,
         ctx.client_name = client->second.client_name;
         ctx.client_version = client->second.client_version;
         ctx.client_capabilities = client->second.client_capabilities;
+        ctx.principal = client->second.principal;
     }
     auto level = session_log_levels_.find(session_id);
     if (level != session_log_levels_.end()) {

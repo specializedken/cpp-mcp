@@ -3869,3 +3869,44 @@ TEST_F(ServerTest, ContextSendHelpersRouteToSession) {
     EXPECT_TRUE(saw_cancelled);
     EXPECT_TRUE(context_form_agrees);
 }
+
+// The context carries the application's principal from the detailed auth
+// handler -- the identity the session was bound to, never the derived binding
+// key and never the token itself.
+TEST(SessionPrincipal, ContextCarriesPrincipal) {
+    PrincipalProbeServer s;
+    std::string seen_principal = "unset";
+    auto probe = tool_builder("probe").with_description("Probe").build();
+    s.srv->register_tool(probe, [&](const json&, const request_context& ctx) -> json {
+        seen_principal = ctx.principal;
+        return json::array();
+    });
+
+    auto [sid, _] = mcp_initialize(*s.cli, "/mcp", bearer("tok-a"));
+    json req = {{"jsonrpc", "2.0"}, {"id", 11}, {"method", "tools/call"},
+                {"params", {{"name", "probe"}}}};
+    auto res = mcp_post(*s.cli, "/mcp", req, sid, bearer("tok-a"));
+    ASSERT_FALSE(res["_body"]["result"]["isError"].get<bool>());
+    EXPECT_EQ(seen_principal, "alice");
+    EXPECT_NE(seen_principal, "p:alice") << "the binding key leaked into the context";
+    EXPECT_NE(seen_principal, "tok-a") << "the token leaked into the context";
+}
+
+// A session bound by the simple auth handler carries a raw token, not a
+// principal: the context field stays empty rather than inventing one.
+TEST(SessionPrincipal, ContextPrincipalEmptyForTokenBoundSession) {
+    PrincipalProbeServer s(0, true, probe_auth::simple);
+    std::string seen_principal = "unset";
+    auto probe = tool_builder("probe").with_description("Probe").build();
+    s.srv->register_tool(probe, [&](const json&, const request_context& ctx) -> json {
+        seen_principal = ctx.principal;
+        return json::array();
+    });
+
+    auto [sid, _] = mcp_initialize(*s.cli, "/mcp", bearer("good"));
+    json req = {{"jsonrpc", "2.0"}, {"id", 12}, {"method", "tools/call"},
+                {"params", {{"name", "probe"}}}};
+    auto res = mcp_post(*s.cli, "/mcp", req, sid, bearer("good"));
+    ASSERT_FALSE(res["_body"]["result"]["isError"].get<bool>());
+    EXPECT_TRUE(seen_principal.empty());
+}

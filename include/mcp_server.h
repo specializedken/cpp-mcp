@@ -61,6 +61,11 @@ struct request_context {
     std::string client_name;
     std::string client_version;
     json client_capabilities = json::object();
+    // The application's principal, as reported by the detailed auth handler
+    // when the session was bound. Empty when the session is bound to a raw
+    // token or when no auth handler is configured; never the binding key and
+    // never the token.
+    std::string principal;
     std::string log_level = "warning";
     std::string remote_addr;
     json request_id;
