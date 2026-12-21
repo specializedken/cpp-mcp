@@ -2354,26 +2354,29 @@ TEST_F(ServerTest, NestingWithinTheLimitIsAccepted) {
     EXPECT_EQ(res["_body"]["result"]["content"][0]["text"], "hello");
 }
 
-TEST_F(ServerTest, ToolCallUnknownReturnsToolError) {
+// The tools page lists an unknown tool and a malformed request (no usable
+// name) under protocol errors: -32602, not a CallToolResult. SEP-1303 moved
+// only input validation of a known tool's arguments to isError results.
+TEST_F(ServerTest, ToolCallUnknownIsProtocolError) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
                 {"params", {{"name", "nonexistent"}}}};
     auto res = mcp_post(*cli_, "/mcp", req, sid);
     ASSERT_EQ(res["_status"], 200);
-    ASSERT_TRUE(res["_body"].contains("result"));
-    EXPECT_FALSE(res["_body"].contains("error"));
-    EXPECT_EQ(res["_body"]["result"]["isError"], true);
-    EXPECT_EQ(res["_body"]["result"]["content"][0]["type"], "text");
+    ASSERT_TRUE(res["_body"].contains("error"));
+    EXPECT_FALSE(res["_body"].contains("result"));
+    EXPECT_EQ(res["_body"]["error"]["code"], -32602);
+    EXPECT_EQ(res["_body"]["error"]["message"], "Unknown tool: nonexistent");
 }
 
-TEST_F(ServerTest, ToolCallMissingNameReturnsToolError) {
+TEST_F(ServerTest, ToolCallMissingNameIsProtocolError) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
                 {"params", json::object()}};
     auto res = mcp_post(*cli_, "/mcp", req, sid);
     ASSERT_EQ(res["_status"], 200);
-    ASSERT_TRUE(res["_body"].contains("result"));
-    EXPECT_EQ(res["_body"]["result"]["isError"], true);
+    ASSERT_TRUE(res["_body"].contains("error"));
+    EXPECT_EQ(res["_body"]["error"]["code"], -32602);
 }
 
 TEST_F(ServerTest, ToolCallBadJsonStringArgsReturnsToolError) {

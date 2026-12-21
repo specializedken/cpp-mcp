@@ -659,6 +659,53 @@ TEST_F(ModernServerFixture, ResourceNotFoundUnderModern) {
     EXPECT_EQ(legacy_out["error"]["code"], -32602);
 }
 
+TEST_F(ModernServerFixture, UnknownToolIsProtocolError) {
+    // The tools page, in 2025-11-25 and 2026-07-28 alike: an unknown tool
+    // and a call without a tool name are protocol errors (-32602), not
+    // tool results with isError. Invalid arguments stay tool results.
+    srv_ = make_server();
+    run_stdio();
+    auto noop = tool_builder("noop").with_description("Noop").build();
+    srv_->register_tool(noop, [](const json&, const request_context&) -> json {
+        return json::array();
+    });
+
+    json frame = modern_request(38, "tools/call");
+    frame["params"]["name"] = "frobnicate";
+    json out = server_test_access::process(*srv_, request::from_json(frame), "");
+    ASSERT_TRUE(out.contains("error")) << out.dump();
+    EXPECT_EQ(out["error"]["code"], -32602);
+    EXPECT_EQ(out["error"]["message"], "Unknown tool: frobnicate");
+
+    json nameless = modern_request(39, "tools/call");
+    out = server_test_access::process(*srv_, request::from_json(nameless), "");
+    ASSERT_TRUE(out.contains("error")) << out.dump();
+    EXPECT_EQ(out["error"]["code"], -32602);
+
+    start_legacy_session("s1");
+    json legacy_frame = {{"jsonrpc", "2.0"}, {"id", 40}, {"method", "tools/call"},
+                         {"params", {{"name", "frobnicate"}}}};
+    json legacy_out =
+        server_test_access::process(*srv_, request::from_json(legacy_frame), "s1");
+    ASSERT_TRUE(legacy_out.contains("error")) << legacy_out.dump();
+    EXPECT_EQ(legacy_out["error"]["code"], -32602);
+
+    // Invalid arguments for a known tool remain a tool execution error.
+    auto typed = tool_builder("typed")
+                     .with_description("Typed")
+                     .with_string_param("id", "An id")
+                     .build();
+    srv_->register_tool(typed, [](const json&, const request_context&) -> json {
+        return json::array();
+    });
+    json bad_args = modern_request(41, "tools/call");
+    bad_args["params"]["name"] = "typed";
+    bad_args["params"]["arguments"] = {{"id", 42}};
+    out = server_test_access::process(*srv_, request::from_json(bad_args), "");
+    ASSERT_TRUE(out.contains("result")) << out.dump();
+    EXPECT_EQ(out["result"]["isError"], true);
+}
+
 TEST_F(ModernServerFixture, MissingCapabilityErrorShape) {
     // The -32021 plumbing: a handler that needs a client capability the
     // request did not declare answers with the schema data shape, on both

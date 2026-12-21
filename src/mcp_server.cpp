@@ -1961,15 +1961,21 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
                 };
             };
 
+            // A call without a usable name, or naming no registered tool,
+            // is a protocol error (-32602), not a tool result: the tools
+            // page lists both under protocol errors. Bad arguments for a
+            // known tool stay tool execution errors, below.
             if (!params.contains("name") || !params["name"].is_string()) {
-                return tool_error("Missing or invalid 'name' parameter");
+                throw mcp_exception(error_code::invalid_params,
+                                    "Missing or invalid 'name' parameter");
             }
 
             std::string tool_name = params["name"];
             auto reg = snapshot();
             auto it = reg->tools.find(tool_name);
             if (it == reg->tools.end()) {
-                return tool_error("Tool not found: " + tool_name);
+                throw mcp_exception(error_code::invalid_params,
+                                    "Unknown tool: " + tool_name);
             }
 
             // A modern request belongs to no session: counting it against
