@@ -37,6 +37,22 @@
 #include <optional>
 #include <utility>
 
+// Build-time tuning. The library's CMake defines these; the fallbacks below
+// match its defaults, so a project that compiles the sources with its own
+// build (or defines only some of them) still builds.
+// Maximum concurrent sessions (0 = unlimited).
+#ifndef MCP_MAX_SESSIONS
+#define MCP_MAX_SESSIONS 64
+#endif
+// Inactive session timeout in seconds (0 = disabled).
+#ifndef MCP_SESSION_TIMEOUT
+#define MCP_SESSION_TIMEOUT 300
+#endif
+// How long an idle SSE stream waits before it sends a keepalive.
+#ifndef MCP_SSE_KEEPALIVE_MS
+#define MCP_SSE_KEEPALIVE_MS 30000
+#endif
+
 // How often a waiting SSE stream checks whether its client has gone away.
 #ifndef MCP_SSE_PEER_CHECK_MS
 #define MCP_SSE_PEER_CHECK_MS 250
