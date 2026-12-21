@@ -1347,6 +1347,12 @@ private:
     void reject_authorization(httplib::Response& res,
                               const auth_result& result) const;
 
+    // The legacy session-based half of handle_mcp_post, after the shared
+    // checks (auth, Content-Type, Accept, parsing) ran there.
+    void post_legacy(const httplib::Request& req, httplib::Response& res,
+                     const json& body, std::string session_id,
+                     const authorization& authorization);
+
     // True when the session has no binding of its own, or its binding matches
     // the presented key. Caller must hold mutex_.
     bool session_binding_matches(const std::string& session_id,

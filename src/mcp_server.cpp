@@ -2661,6 +2661,15 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         return;
     }
 
+    post_legacy(req, res, body, std::move(session_id), authorization);
+}
+
+// The legacy Streamable HTTP POST path (2025-03-26 to 2025-11-25): sessions
+// minted at initialize, every other request tied to one. The shared checks
+// (auth, Content-Type, Accept, parsing) already ran in handle_mcp_post.
+void server::post_legacy(const httplib::Request& req, httplib::Response& res,
+                         const json& body, std::string session_id,
+                         const authorization& authorization) {
     // Check if this is an initialize request (no session needed)
     bool is_initialize = false;
     if (body.contains("method") && body["method"].is_string() && body["method"] == "initialize") {
