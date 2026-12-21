@@ -114,6 +114,18 @@ struct server_test_access {
         for (const auto &entry : srv.stream_routes_) n += entry.second.size();
         return n;
     }
+    // Stdio requests read but not yet completed (queued or running).
+    static size_t stdio_pending_total(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        return srv.stdio_pending_.size();
+    }
+    // True when a cancel has landed on the pending record of this stdio
+    // request id (as its JSON dump, e.g. json(2).dump()).
+    static bool stdio_pending_cancelled(server &srv, const std::string &rid) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        auto it = srv.stdio_pending_.find(rid);
+        return it != srv.stdio_pending_.end() && it->second;
+    }
     // The concurrent-call cap counter: how many calls are admitted right
     // now. Atomic, so no lock needed.
     static size_t active_call_slots(server &srv) {

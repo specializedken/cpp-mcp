@@ -4013,7 +4013,8 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
 json server::process_request(const request& req,
                              const std::string& session_id,
                              const std::string& remote_addr,
-                             const std::string& principal) {
+                             const std::string& principal,
+                             bool* reply_suppressed) {
     // 2026-07-28 routing, ahead of everything else. The order matters:
     // initialize under the modern era is refused outright; an initialized
     // legacy session outranks modern _meta (its client established legacy
@@ -4063,7 +4064,8 @@ json server::process_request(const request& req,
                     // notification machinery below, unchanged.
                 } else {
                     return serve_modern_request(req, meta, session_id,
-                                                remote_addr, principal);
+                                                remote_addr, principal,
+                                                reply_suppressed);
                 }
             } else {
                 // The versioning page: a server that does not implement the
@@ -4095,7 +4097,18 @@ json server::process_request(const request& req,
     // Check if it is a notification
     if (req.is_notification()) {
         if (req.method == "notifications/initialized") {
-            set_session_initialized(session_id, true);
+            // The stdio pseudo-session exists before any client speaks, so
+            // the notification alone must not make the process legacy: that
+            // takes an answered initialize first. A modern-only server never
+            // answers one, so there the notification is always ignored.
+            if (session_id == stdio_session_id_ &&
+                (protocol_eras_ == protocol_eras::modern ||
+                 !session_has_client_info(session_id))) {
+                LOG_WARNING("stdio: ignoring notifications/initialized "
+                            "without a completed initialize");
+            } else {
+                set_session_initialized(session_id, true);
+            }
         } else if (req.method == "notifications/cancelled") {
             // Only a running request can be cancelled. Ignoring other ids
             // keeps a stream of cancels from growing memory without bound.
@@ -4107,6 +4120,16 @@ json server::process_request(const request& req,
                     auto running = session->second.find(rid);
                     if (running != session->second.end()) {
                         running->second = true;
+                    }
+                }
+                // A stdio request can still be waiting in the pool queue,
+                // where no in-flight entry exists yet. Marking its pending
+                // record makes the cancel stick: the task reads it when it
+                // registers its entry. Unknown ids stay ignored.
+                if (session_id == stdio_session_id_) {
+                    auto pending = stdio_pending_.find(rid);
+                    if (pending != stdio_pending_.end()) {
+                        pending->second = true;
                     }
                 }
             }
@@ -4213,7 +4236,10 @@ json server::process_request(const request& req,
                         "Duplicate request id"
                     ).to_json();
                 }
-                in_flight_requests_[session_id][rid] = false;
+                // A stdio cancel that landed while this request was queued
+                // is not lost: the handler sees it from the start (the
+                // legacy reply is still sent).
+                in_flight_requests_[session_id][rid] = stdio_pre_cancelled(session_id, rid);
             }
             struct in_flight_guard {
                 server& self;
@@ -4281,7 +4307,8 @@ json server::process_request(const request& req,
 json server::serve_modern_request(const request& req, const json& meta,
                                   const std::string& session_id,
                                   const std::string& remote_addr,
-                                  const std::string& principal) {
+                                  const std::string& principal,
+                                  bool* reply_suppressed) {
     {
         json meta_error = modern_meta_error(req, meta);
         if (!meta_error.is_null()) {
@@ -4330,7 +4357,7 @@ json server::serve_modern_request(const request& req, const json& meta,
                 "Duplicate request id"
             ).to_json();
         }
-        in_flight_requests_[session_id][rid] = false;
+        in_flight_requests_[session_id][rid] = stdio_pre_cancelled(session_id, rid);
     }
     struct modern_in_flight_guard {
         server& self;
@@ -4348,18 +4375,49 @@ json server::serve_modern_request(const request& req, const json& meta,
         }
     } guard{*this, session_id, rid};
 
+    // Whether the client cancelled this request, read under mutex_. The
+    // reply of a cancelled modern stdio request is never written (the stdio
+    // page: no further messages once cancelled), so the transport has to
+    // learn the answer before the guard erases the entry. This read is the
+    // moment the request counts as completed: a cancel that lands after it
+    // finds no entry and is ignored, which the cancellation page allows.
+    auto cancelled_now = [&]() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto session = in_flight_requests_.find(session_id);
+        if (session == in_flight_requests_.end()) {
+            return false;
+        }
+        auto running = session->second.find(rid);
+        return running != session->second.end() && running->second;
+    };
+    auto note_reply = [&]() {
+        if (reply_suppressed != nullptr) {
+            *reply_suppressed = cancelled_now();
+        }
+    };
+    // Cancelled while it sat in the queue: the handler never runs and no
+    // reply is sent.
+    if (reply_suppressed != nullptr && cancelled_now()) {
+        *reply_suppressed = true;
+        return json::object();
+    }
+
     try {
         LOG_INFO("Calling modern method handler: ", log_safe(req.method));
         json result = handler(
             req.params,
             make_modern_context(req, meta, session_id, remote_addr, principal));
         LOG_INFO("Modern method call successful: ", log_safe(req.method));
-        return response::create_success(req.id, finish_modern_result(req.method, result))
-            .to_json();
+        json reply =
+            response::create_success(req.id, finish_modern_result(req.method, result))
+                .to_json();
+        note_reply();
+        return reply;
     } catch (const mcp_exception& e) {
         // Same mapping as the legacy path, data payload included.
         LOG_ERROR("MCP exception: ", log_safe(e.what()), ", code: ",
                   static_cast<int>(e.code()));
+        note_reply();
         return response::create_error(
             req.id,
             e.code(),
@@ -4369,6 +4427,7 @@ json server::serve_modern_request(const request& req, const json& meta,
     } catch (const std::exception& e) {
         LOG_ERROR("Exception while processing modern request: ",
                   log_safe(e.what()));
+        note_reply();
         return response::create_error(
             req.id,
             error_code::internal_error,
@@ -4377,6 +4436,7 @@ json server::serve_modern_request(const request& req, const json& meta,
         ).to_json();
     } catch (...) {
         LOG_ERROR("Unknown exception while processing modern request");
+        note_reply();
         return response::create_error(
             req.id,
             error_code::internal_error,
@@ -4668,6 +4728,21 @@ void server::deliver_jsonrpc(const std::string& session_id,
     // notifications go to the output fd as plain JSON lines, serialized as
     // whole lines so concurrent producers cannot interleave partial frames.
     if (session_id == stdio_session_id_) {
+        // Everything that arrives here is addressed to the session, not to
+        // a request. Only a legacy-initialized process may receive that: a
+        // modern client has no session, and the stdio page lists exactly
+        // three things the server may write (replies, notifications tied to
+        // an in-flight request, subscription notifications), none of which
+        // is a server request or an unsolicited notification. Request-scoped
+        // output takes stdio_write_request_scoped() instead.
+        if (!stdio_legacy_active()) {
+            LOG_WARNING("stdio: dropped a server-initiated ",
+                        message.contains("id") ? "request" : "notification",
+                        " (",
+                        log_safe(message.value("method", std::string())),
+                        "): the client has not initialized a legacy session");
+            return;
+        }
         stdio_write_line(wire(message));
         return;
     }
@@ -4807,8 +4882,10 @@ std::vector<std::string> server::get_active_sessions() const {
     return sessions;
 }
 
-void server::send_progress(const std::string& session_id, const json& progress_token,
-                           double progress, double total, const std::string& message) {
+// The notifications/progress message for one progress report, shared by the
+// session-id and context forms of send_progress.
+static json make_progress_message(const json& progress_token, double progress,
+                                  double total, const std::string& message) {
     json params = {
         {"progressToken", progress_token},
         {"progress", progress}
@@ -4821,7 +4898,13 @@ void server::send_progress(const std::string& session_id, const json& progress_t
     }
     auto notif = request::create_notification("progress");
     notif.params = params;
-    const json message_json = notif.to_json();
+    return notif.to_json();
+}
+
+void server::send_progress(const std::string& session_id, const json& progress_token,
+                           double progress, double total, const std::string& message) {
+    const json message_json =
+        make_progress_message(progress_token, progress, total, message);
 
     // A streamed request's progress rides its POST reply stream, not the
     // session's GET stream. A token with no live route (the request already
@@ -4879,6 +4962,10 @@ void server::send_log(const request_context& ctx, const std::string& level,
                 return;
             }
         }
+        if (ctx.session_id == stdio_session_id_) {
+            stdio_write_request_scoped(ctx.request_id, notif.to_json());
+            return;
+        }
         send_jsonrpc(ctx.session_id, notif.to_json());
         return;
     }
@@ -4903,6 +4990,13 @@ void server::send_log(const request_context& ctx, const std::string& level,
 
 void server::send_progress(const request_context& ctx, const json& progress_token,
                            double progress, double total, const std::string& message) {
+    if (ctx.modern_request && ctx.session_id == stdio_session_id_) {
+        // A modern stdio request's progress is tied to that request.
+        stdio_write_request_scoped(
+            ctx.request_id,
+            make_progress_message(progress_token, progress, total, message));
+        return;
+    }
     send_progress(ctx.session_id, progress_token, progress, total, message);
 }
 
@@ -5391,6 +5485,14 @@ void server::stdio_handle_frame(const std::string& line) {
     // as on the HTTP transports.
     if (!body.contains("method") && body.contains("id") &&
         (body.contains("result") || body.contains("error"))) {
+        // A legacy client legitimately answers the requests a legacy
+        // session sends it (sampling, roots), so that path stays as it was.
+        // A modern client must not send responses at all, and the server
+        // sends it no requests: say so on stderr, answer nothing.
+        if (!stdio_legacy_active()) {
+            LOG_WARNING("stdio: ignoring a JSON-RPC response from the client; "
+                        "the server has sent no request to answer");
+        }
         return;
     }
 
@@ -5420,23 +5522,55 @@ void server::stdio_handle_frame(const std::string& line) {
         return;
     }
 
+    // One id namespace per process, legacy and modern alike: an id is in
+    // flight from the moment it is read until its reply is about to be
+    // written. The pending record also lets a cancel reach a request that is
+    // still queued, where no in-flight entry exists yet.
+    const std::string pending_id = req.id.dump();
+    bool accepted;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        accepted = stdio_pending_.emplace(pending_id, false).second;
+    }
+    if (!accepted) {
+        stdio_write_error(req.id, error_code::invalid_request,
+                          "Duplicate request id");
+        return;
+    }
     // Requests are dispatched to the thread pool: replies go out as they
     // become ready, not in request order, like the HTTP transport.
     try {
-        thread_pool_.enqueue([this, req]() {
+        thread_pool_.enqueue([this, req, pending_id]() {
             // Like the HTTP pool tasks: this runs server code, so stop()
             // raised from inside it must defer instead of waiting for a
             // shutdown that joins this worker.
             server_thread_scope scope(this);
+            auto forget_pending = [this, &pending_id]() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stdio_pending_.erase(pending_id);
+            };
             // Drop work that never started, like the legacy transport does.
             if (!running_) {
+                forget_pending();
                 return;
             }
-            const json result =
-                process_request(req, stdio_session_id_, stdio_session_id_);
-            stdio_write_line(wire(result));
+            // A modern request the client cancelled gets no reply at all
+            // (the stdio page: no further messages for it).
+            bool suppressed = false;
+            const json result = process_request(
+                req, stdio_session_id_, stdio_session_id_, "", &suppressed);
+            // The id is free again before the reply is visible, so a client
+            // that reuses it the moment it reads the reply is accepted.
+            forget_pending();
+            if (!suppressed) {
+                stdio_write_line(wire(result));
+            }
         });
     } catch (const std::exception&) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stdio_pending_.erase(pending_id);
+        }
         // Queue full or pool stopped. HTTP answers 503 {"error":"Server
         // busy"} — a status stdio cannot express — so the same condition
         // becomes a JSON-RPC internal error here, keeping the id so the
@@ -5476,6 +5610,42 @@ void server::stdio_write_line(const std::string& payload) {
         LOG_ERROR("start_stdio: write failed: ", std::strerror(errno));
         return;
     }
+}
+
+bool server::stdio_legacy_active() const {
+    return is_session_initialized(stdio_session_id_);
+}
+
+bool server::stdio_pre_cancelled(const std::string& session_id,
+                                 const std::string& rid) const {
+    // Caller holds mutex_.
+    if (session_id != stdio_session_id_) {
+        return false;
+    }
+    auto pending = stdio_pending_.find(rid);
+    return pending != stdio_pending_.end() && pending->second;
+}
+
+void server::stdio_write_request_scoped(const json& request_id, const json& message) {
+    // Only while the request is in flight and not cancelled. The check and
+    // the write are not one atomic step: a cancel processed by the reader
+    // between them lets this one line out after the cancel was seen. The
+    // client cannot tell that line from one written just before it sent the
+    // cancel on this single ordered stream, and closing the window would
+    // make the reader wait on the writer mutex behind a client that is not
+    // draining stdout (a pipe deadlock), so the window is accepted.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto session = in_flight_requests_.find(stdio_session_id_);
+        if (session == in_flight_requests_.end()) {
+            return;
+        }
+        auto running = session->second.find(request_id.dump());
+        if (running == session->second.end() || running->second) {
+            return;
+        }
+    }
+    stdio_write_line(wire(message));
 }
 
 void server::stdio_write_error(const json& id, error_code code,
