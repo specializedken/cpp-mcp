@@ -370,6 +370,46 @@ If the client closes the stream, the request is cancelled: `is_cancelled()`
 turns true in the handler, the stream ends, and the handler's result is
 dropped when it arrives.
 
+### Protocol Eras and server/discover
+
+The server speaks both protocol eras at once. `protocol_eras` controls how:
+
+```cpp
+srv_conf.protocol_eras = mcp::protocol_eras::both;  // default
+```
+
+- `both` (default): a request carrying the modern per-request `_meta`
+  (`io.modelcontextprotocol/protocolVersion` and
+  `io.modelcontextprotocol/clientCapabilities`) is served statelessly — no
+  `initialize`, no session. Everything else keeps the legacy session rules.
+  Legacy clients never send modern `_meta`, so they are unaffected.
+- `modern`: only the modern path exists; `initialize` is refused with
+  `-32601`, naming the supported versions in `error.data.supported`.
+- `legacy`: the modern path is off; requests carrying modern `_meta` fall
+  back to the legacy rules.
+
+Every modern result carries `resultType` (default `"complete"`) and
+`_meta["io.modelcontextprotocol/serverInfo"]`. The six cacheable methods —
+`server/discover`, `tools/list`, `prompts/list`, `resources/list`,
+`resources/templates/list` and `resources/read` — additionally carry `ttlMs`
+and `cacheScope`, configured by:
+
+```cpp
+srv_conf.cache_ttl_ms = 0;              // 0 means immediately stale
+srv_conf.cache_scope = "private";       // or "public"
+srv_conf.cache_overrides["tools/list"] = {99, "public"};  // per method
+```
+
+`server/discover` is served statelessly too: it answers with the
+`supportedVersions` built from the configured eras, the configured
+capabilities, `instructions` when set, and the cache fields. A dual-era
+client can probe it before `initialize` to find out which eras the server
+speaks.
+
+Under modern requests, logs ride only when the request's `_meta` carries a
+`logLevel`: that level filters them, and its absence means the server sends
+no `notifications/message` for that request.
+
 ### Server-to-Client Notifications
 
 ```cpp
