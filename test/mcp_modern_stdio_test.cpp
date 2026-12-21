@@ -689,6 +689,38 @@ TEST_F(ModernStdioTest, ClientResponseIsIgnoredWithWarning) {
     }
 }
 
+// Closing stdin cancels nothing: a modern request in flight at EOF runs to
+// completion, its reply is written, and only then does start_stdio return.
+TEST_F(ModernStdioTest, EofLetsInFlightModernRequestFinishAndReply) {
+    srv_ = make_modern_server(protocol_eras::both, 2);
+    std::atomic<bool> saw_cancel{false};
+    srv_->register_method("modern/slow", [this, &saw_cancel](const json&, const request_context& ctx) -> json {
+        started_ = true;
+        hold_.wait(4000);
+        saw_cancel = srv_->is_cancelled(ctx);
+        return {{"slow", true}};
+    });
+    run_stdio();
+    write_frame(rpc_frame(1, "modern/slow", modern_params()));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!started_ && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(started_.load());
+
+    close_input();
+    // Still draining: the handler has not finished, so start_stdio is waiting.
+    EXPECT_EQ(std::future_status::timeout, run_.wait_for(std::chrono::milliseconds(300)));
+
+    hold_.open();
+    const json reply = read_frame();
+    EXPECT_EQ(1, reply.value("id", 0));
+    ASSERT_TRUE(reply.contains("result")) << reply.dump();
+    EXPECT_EQ("complete", reply["result"].value("resultType", ""));
+    EXPECT_EQ(std::future_status::ready, run_.wait_for(std::chrono::seconds(2)));
+    EXPECT_FALSE(saw_cancel.load()) << "EOF must not cancel an in-flight request";
+}
+
 } // namespace
 
 #endif  // !_WIN32
