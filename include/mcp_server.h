@@ -1384,6 +1384,12 @@ private:
                               const std::string& session_id,
                               const std::string& remote_addr);
 
+    // The finisher every modern result passes through: adds the resultType
+    // default, merges the server info into _meta without clobbering anything
+    // a handler put there, and adds the cache hints on the cacheable
+    // methods. Legacy results never come through here.
+    json finish_modern_result(const std::string& method, json result) const;
+
     // The disconnect twin of notifications/cancelled: marks a request
     // cancelled, but only while it is still in flight. A streamed reply
     // whose provider found the peer gone uses this to wind the handler

@@ -996,6 +996,28 @@ server::server(const server::configuration& conf)
         set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
         set_jsonrpc_error(res, 500, nullptr, error_code::internal_error, "Internal error");
     });
+
+    // server/discover is the modern era's entry point, and servers MUST
+    // implement it. Installed unconditionally: unlike the list handlers it
+    // does not depend on anything having been registered. The finisher adds
+    // resultType, the server info and the cache hints on the way out.
+    if (method_handlers_.find("server/discover") == method_handlers_.end()) {
+        method_handlers_["server/discover"] =
+            [this](const json& params, const request_context& ctx) -> json {
+                auto reg = snapshot();
+                json result;
+                result["supportedVersions"] = supported_mcp_versions(protocol_eras_);
+                // The capability set is open and app-configured; report it
+                // as configured. A null default becomes an empty object,
+                // which is what the schema asks for.
+                result["capabilities"] =
+                    reg->capabilities.is_object() ? reg->capabilities : json::object();
+                if (!reg->instructions.empty()) {
+                    result["instructions"] = reg->instructions;
+                }
+                return result;
+            };
+    }
 }
 
 server::~server() {
@@ -3528,7 +3550,8 @@ json server::serve_modern_request(const request& req, const json& meta,
         json result = handler(
             req.params, make_modern_context(req, meta, session_id, remote_addr));
         LOG_INFO("Modern method call successful: ", log_safe(req.method));
-        return response::create_success(req.id, result).to_json();
+        return response::create_success(req.id, finish_modern_result(req.method, result))
+            .to_json();
     } catch (const mcp_exception& e) {
         // Same mapping as the legacy path, data payload included.
         LOG_ERROR("MCP exception: ", log_safe(e.what()), ", code: ",
@@ -3556,6 +3579,68 @@ json server::serve_modern_request(const request& req, const json& meta,
             "Unknown internal error"
         ).to_json();
     }
+}
+
+json server::finish_modern_result(const std::string& method, json result) const {
+    // A result that is not an object carries nothing to annotate; handlers
+    // return objects by contract, so this only keeps the finisher honest.
+    if (!result.is_object()) {
+        return result;
+    }
+
+    // Every modern result states its completeness. A handler that already
+    // set resultType (input_required, once round trips exist) keeps its own.
+    if (!result.contains("resultType")) {
+        result["resultType"] = "complete";
+    }
+
+    // The server info rides in _meta. Merge, never clobber: whatever keys a
+    // handler put in _meta stay, including a serverInfo it set itself.
+    if (!result.contains("_meta") || !result["_meta"].is_object()) {
+        result["_meta"] = json::object();
+    }
+    auto reg = snapshot();
+    if (!result["_meta"].contains(kMetaServerInfo)) {
+        result["_meta"][kMetaServerInfo] = {{"name", reg->name}, {"version", reg->version}};
+    }
+
+    // Cache hints go on the cacheable methods only, as configured, with a
+    // per-method override winning where one exists. The spec bounds hold
+    // whatever the configuration says: ttlMs is never negative, cacheScope
+    // is one of the two names, and the same scope rides every page of a
+    // list because it comes from configuration, not from the handler.
+    static const std::vector<std::string> cacheable_methods = {
+        "server/discover", "tools/list", "prompts/list",
+        "resources/list", "resources/templates/list", "resources/read"};
+    if (std::find(cacheable_methods.begin(), cacheable_methods.end(), method)
+        == cacheable_methods.end()) {
+        return result;
+    }
+
+    std::int64_t ttl_ms = cache_ttl_ms_;
+    std::string scope = cache_scope_;
+    auto method_override = cache_overrides_.find(method);
+    if (method_override != cache_overrides_.end()) {
+        if (method_override->second.ttl_ms) {
+            ttl_ms = *method_override->second.ttl_ms;
+        }
+        if (method_override->second.scope) {
+            scope = *method_override->second.scope;
+        }
+    }
+    if (ttl_ms < 0) {
+        ttl_ms = 0;
+    }
+    if (scope != "public" && scope != "private") {
+        scope = "private";
+    }
+    if (!result.contains("ttlMs")) {
+        result["ttlMs"] = ttl_ms;
+    }
+    if (!result.contains("cacheScope")) {
+        result["cacheScope"] = scope;
+    }
+    return result;
 }
 
 request_context server::make_modern_context(const request& req, const json& meta,

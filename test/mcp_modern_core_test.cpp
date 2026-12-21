@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <future>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -118,6 +119,7 @@ TEST(ModernMessageFormat, ExceptionCarriesDataOnlyWhenGiven) {
 static const char* kVersionKey = "io.modelcontextprotocol/protocolVersion";
 static const char* kCapsKey = "io.modelcontextprotocol/clientCapabilities";
 static const char* kClientInfoKey = "io.modelcontextprotocol/clientInfo";
+static const char* kServerInfoKey = "io.modelcontextprotocol/serverInfo";
 
 // A params object carrying a modern _meta: the required version key plus
 // the required capabilities ({} by default), merged with any extras.
@@ -685,5 +687,222 @@ TEST_F(ModernServerFixture, MissingCapabilityErrorShape) {
     ASSERT_TRUE(legacy_out.contains("error"));
     EXPECT_EQ(legacy_out["error"]["code"], -32021);
     EXPECT_TRUE(legacy_out["error"]["data"]["requiredCapabilities"].contains("elicitation"));
+}
+
+// ---------------------------------------------------------------------------
+// The finisher and server/discover (stage 8)
+// ---------------------------------------------------------------------------
+
+// Registers one of each registrable thing, so the four list methods, the two
+// request methods that carry names, and resources/read all exist.
+static void register_everything(server& srv) {
+    srv.register_tool(tool_builder("noop").with_description("Noop").build(),
+                      [](const json&, const std::string&) -> json { return json::array(); });
+    auto res = std::make_shared<text_resource>("test://r", "r", "text/plain", "");
+    res->set_text("x");
+    srv.register_resource("test://r", res);
+    srv.register_resource_template(
+        "test://items/{id}", "item", "application/json", "Item by ID",
+        [](const std::string& uri, const std::map<std::string, std::string>& params,
+           const std::string&) -> json {
+            return {{"uri", uri}, {"mimeType", "application/json"},
+                    {"text", params.at("id")}};
+        });
+    prompt greet;
+    greet.name = "greet";
+    greet.description = "Greet";
+    srv.register_prompt(greet, [](const json&, const std::string&) -> json {
+        return {{"description", "A greeting"}, {"messages", json::array()}};
+    });
+}
+
+TEST_F(ModernServerFixture, DiscoverResultShape) {
+    srv_ = make_server();
+    run_stdio();
+
+    json out = server_test_access::process(
+        *srv_, request::from_json(modern_request(100, "server/discover")), "");
+    ASSERT_TRUE(out.contains("result")) << out.dump();
+    const json& result = out["result"];
+
+    // The finisher's defaults land on every modern result...
+    EXPECT_EQ(result["resultType"], "complete");
+    EXPECT_GE(result["ttlMs"].get<int64_t>(), 0);
+    EXPECT_EQ(result["cacheScope"], "private");
+    // ...and discover adds its own payload.
+    EXPECT_TRUE(result["supportedVersions"].is_array());
+    EXPECT_FALSE(result["supportedVersions"].empty());
+    EXPECT_TRUE(result["capabilities"].is_object());
+    EXPECT_FALSE(result.contains("instructions"));
+    ASSERT_TRUE(result.contains("_meta")) << result.dump();
+    EXPECT_EQ(result["_meta"][kServerInfoKey]["name"], "ModernCoreTestServer");
+    EXPECT_EQ(result["_meta"][kServerInfoKey]["version"], "1.0.0");
+}
+
+TEST_F(ModernServerFixture, DiscoverSupportedVersionsPerEra) {
+    srv_ = make_server(protocol_eras::both);
+    run_stdio();
+    json both = server_test_access::process(
+        *srv_, request::from_json(modern_request(101, "server/discover")), "");
+    ASSERT_TRUE(both.contains("result")) << both.dump();
+    const json& sv = both["result"]["supportedVersions"];
+    ASSERT_FALSE(sv.empty());
+    // Modern first, then the legacy versions.
+    EXPECT_EQ(sv[0], "2026-07-28");
+    EXPECT_EQ(sv.size(), supported_mcp_versions(protocol_eras::both).size());
+
+    srv_.reset();
+    srv_ = make_server(protocol_eras::modern);
+    run_stdio();
+    json modern_only = server_test_access::process(
+        *srv_, request::from_json(modern_request(102, "server/discover")), "");
+    ASSERT_TRUE(modern_only.contains("result")) << modern_only.dump();
+    EXPECT_EQ(modern_only["result"]["supportedVersions"],
+              (json::array({"2026-07-28"})));
+}
+
+TEST_F(ModernServerFixture, DiscoverCarriesInstructionsWhenConfigured) {
+    srv_ = make_server();
+    srv_->set_instructions("Use the tools to get things done.");
+    run_stdio();
+
+    json out = server_test_access::process(
+        *srv_, request::from_json(modern_request(103, "server/discover")), "");
+    ASSERT_TRUE(out.contains("result")) << out.dump();
+    EXPECT_EQ(out["result"]["instructions"], "Use the tools to get things done.");
+}
+
+TEST_F(ModernServerFixture, ResultTypeOnEveryModernResult) {
+    srv_ = make_server();
+    register_everything(*srv_);
+    run_stdio();
+
+    // Sends one modern request and returns its result, failing the test if
+    // the answer is not one.
+    auto probe = [&](int id, const std::string& method,
+                     json extra_params = json::object()) {
+        json frame = modern_request(id, method);
+        for (auto& [key, value] : extra_params.items()) {
+            frame["params"][key] = value;
+        }
+        json out = server_test_access::process(*srv_, request::from_json(frame), "");
+        if (!out.contains("result")) {
+            ADD_FAILURE() << method << " failed: " << out.dump();
+            return json::object();
+        }
+        return out["result"];
+    };
+
+    // Every modern result carries resultType, including results that are
+    // otherwise empty.
+    EXPECT_EQ(probe(110, "tools/list")["resultType"], "complete");
+    EXPECT_EQ(probe(111, "prompts/list")["resultType"], "complete");
+    EXPECT_EQ(probe(112, "resources/list")["resultType"], "complete");
+    EXPECT_EQ(probe(113, "resources/templates/list")["resultType"], "complete");
+    EXPECT_EQ(probe(114, "tools/call",
+                    json{{"name", "noop"}, {"arguments", json::object()}})["resultType"],
+              "complete");
+    EXPECT_EQ(probe(115, "prompts/get", json{{"name", "greet"}})["resultType"],
+              "complete");
+    EXPECT_EQ(probe(116, "resources/read", json{{"uri", "test://r"}})["resultType"],
+              "complete");
+    EXPECT_EQ(probe(117, "server/discover")["resultType"], "complete");
+
+    // A resultType the handler set itself survives the finisher.
+    srv_->register_method(
+        "test/input-required",
+        [](const json&, const request_context&) -> json {
+            return {{"resultType", "input_required"}};
+        });
+    EXPECT_EQ(probe(118, "test/input-required")["resultType"], "input_required");
+
+    // Legacy results are never touched: no resultType, no cache hints.
+    start_legacy_session("s1");
+    json legacy_frame = {{"jsonrpc", "2.0"}, {"id", 119}, {"method", "tools/list"}};
+    json legacy_out =
+        server_test_access::process(*srv_, request::from_json(legacy_frame), "s1");
+    ASSERT_TRUE(legacy_out.contains("result")) << legacy_out.dump();
+    EXPECT_FALSE(legacy_out["result"].contains("resultType"));
+    EXPECT_FALSE(legacy_out["result"].contains("ttlMs"));
+}
+
+TEST_F(ModernServerFixture, CacheFieldsOnCacheableMethods) {
+    server::configuration conf;
+    conf.name = "ModernCoreTestServer";
+    conf.version = "1.0.0";
+    conf.protocol_eras = protocol_eras::both;
+    conf.cache_ttl_ms = 1234;
+    conf.cache_scope = "public";
+    // A per-method override: tools/list gets its own ttl, same scope.
+    conf.cache_overrides["tools/list"] =
+        server::configuration::cache_override{99, std::nullopt};
+    srv_ = std::make_unique<server>(conf);
+    register_everything(*srv_);
+    run_stdio();
+
+    auto probe = [&](int id, const std::string& method,
+                     json extra_params = json::object()) {
+        json frame = modern_request(id, method);
+        for (auto& [key, value] : extra_params.items()) {
+            frame["params"][key] = value;
+        }
+        json out = server_test_access::process(*srv_, request::from_json(frame), "");
+        if (!out.contains("result")) {
+            ADD_FAILURE() << method << " failed: " << out.dump();
+            return json::object();
+        }
+        return out["result"];
+    };
+
+    // The six cacheable methods carry the configured hints...
+    EXPECT_EQ(probe(130, "server/discover")["ttlMs"], 1234);
+    EXPECT_EQ(probe(131, "server/discover")["cacheScope"], "public");
+    // ...tools/list carries its override...
+    EXPECT_EQ(probe(132, "tools/list")["ttlMs"], 99);
+    EXPECT_EQ(probe(133, "tools/list")["cacheScope"], "public");
+    // ...and the rest carry the configured defaults.
+    EXPECT_EQ(probe(134, "prompts/list")["ttlMs"], 1234);
+    EXPECT_EQ(probe(135, "resources/list")["cacheScope"], "public");
+    EXPECT_EQ(probe(136, "resources/templates/list")["ttlMs"], 1234);
+    EXPECT_EQ(probe(137, "resources/read", json{{"uri", "test://r"}})["cacheScope"],
+              "public");
+
+    // tools/call and prompts/get are not cacheable: no hints on them.
+    EXPECT_FALSE(probe(138, "tools/call",
+                       json{{"name", "noop"}, {"arguments", json::object()}})
+                     .contains("ttlMs"));
+    EXPECT_FALSE(probe(139, "prompts/get", json{{"name", "greet"}})
+                     .contains("cacheScope"));
+}
+
+TEST_F(ModernServerFixture, ServerInfoMergedNotClobbered) {
+    srv_ = make_server();
+    run_stdio();
+    srv_->register_method(
+        "test/meta-own",
+        [](const json&, const request_context&) -> json {
+            return {{"_meta", {{"own", 1}}}, {"value", 7}};
+        });
+    srv_->register_method(
+        "test/meta-server-info",
+        [](const json&, const request_context&) -> json {
+            return {{"_meta",
+                     {{kServerInfoKey, {{"name", "HandlerServer"}, {"version", "9"}}}}}};
+        });
+
+    // The finisher merges into a handler's _meta without clobbering it...
+    json out = server_test_access::process(
+        *srv_, request::from_json(modern_request(140, "test/meta-own")), "");
+    ASSERT_TRUE(out.contains("result")) << out.dump();
+    EXPECT_EQ(out["result"]["_meta"]["own"], 1);
+    EXPECT_EQ(out["result"]["value"], 7);
+    EXPECT_EQ(out["result"]["_meta"][kServerInfoKey]["name"], "ModernCoreTestServer");
+
+    // ...and never overwrites a serverInfo the handler set itself.
+    json own_info = server_test_access::process(
+        *srv_, request::from_json(modern_request(141, "test/meta-server-info")), "");
+    ASSERT_TRUE(own_info.contains("result")) << own_info.dump();
+    EXPECT_EQ(own_info["result"]["_meta"][kServerInfoKey]["name"], "HandlerServer");
+    EXPECT_EQ(own_info["result"]["_meta"][kServerInfoKey]["version"], "9");
 }
 #endif  // _WIN32
