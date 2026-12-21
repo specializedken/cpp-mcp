@@ -82,6 +82,27 @@ bool is_capped_call_method(const std::string& method) {
            method == "prompts/get";
 }
 
+// The reserved per-request _meta keys of the 2026-07-28 revision.
+constexpr const char* kMetaProtocolVersion = "io.modelcontextprotocol/protocolVersion";
+constexpr const char* kMetaClientCapabilities = "io.modelcontextprotocol/clientCapabilities";
+constexpr const char* kMetaClientInfo = "io.modelcontextprotocol/clientInfo";
+constexpr const char* kMetaLogLevel = "io.modelcontextprotocol/logLevel";
+constexpr const char* kMetaServerInfo = "io.modelcontextprotocol/serverInfo";
+
+// Methods the 2026-07-28 revision removed from the core: sessions and the
+// initialize handshake, ping, session logging, roots notifications, resource
+// subscriptions (subscriptions/listen replaces them) and the tasks extension.
+// A modern request for one of them gets -32601. The transport-level removals
+// (the GET stream, Mcp-Session-Id) are the transport's concern, stage 9.
+bool is_removed_modern_method(const std::string& method) {
+    static const std::vector<std::string> removed = {
+        "initialize", "notifications/initialized", "ping", "logging/setLevel",
+        "notifications/roots/list_changed", "resources/subscribe",
+        "resources/unsubscribe", "tasks/list", "tasks/result",
+        "notifications/elicitation/complete"};
+    return std::find(removed.begin(), removed.end(), method) != removed.end();
+}
+
 // Releases a concurrent-call slot when it goes out of scope, so every exit
 // path from handle_mcp_post (including an unexpected exception) gives the
 // slot back. process_request never throws, but the guard keeps the accounting
@@ -915,6 +936,10 @@ server::server(const server::configuration& conf)
     , write_timeout_sec_(conf.write_timeout_sec)
     , keep_alive_timeout_sec_(conf.keep_alive_timeout_sec)
     , max_concurrent_calls_(conf.max_concurrent_calls)
+    , protocol_eras_(conf.protocol_eras)
+    , cache_ttl_ms_(conf.cache_ttl_ms)
+    , cache_scope_(conf.cache_scope)
+    , cache_overrides_(conf.cache_overrides)
 {
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -1528,6 +1553,8 @@ context_method_handler server::make_resources_read_handler() {
             }
         }
 
+        // Resource not found is -32602 in every era. The retired -32002 (a
+        // 2025-11-25 and earlier code) is never emitted by this server.
         throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
     };
 }
@@ -1725,7 +1752,10 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
                 return tool_error("Tool not found: " + tool_name);
             }
 
-            {
+            // A modern request belongs to no session: counting it against
+            // the transport id (the stdio pseudo-session, or whatever the
+            // caller passed) would misattribute the call.
+            if (!ctx.modern_request) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it_session = session_clients_.find(ctx.session_id);
                 if (it_session != session_clients_.end()) {
@@ -3149,6 +3179,84 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
 json server::process_request(const request& req,
                              const std::string& session_id,
                              const std::string& remote_addr) {
+    // 2026-07-28 routing, ahead of everything else. The order matters:
+    // initialize under the modern era is refused outright; an initialized
+    // legacy session outranks modern _meta (its client established legacy
+    // semantics, and serving its requests statelessly would ignore the
+    // session); only then does modern _meta select the stateless path.
+    if (req.method == "initialize" && protocol_eras_ == protocol_eras::modern) {
+        // The versioning page leaves the code implementation-defined for a
+        // modern-only server facing a legacy client, and asks it to name its
+        // supported versions in any error returned to initialize. -32601 is
+        // the honest code — initialize is an unknown method under modern —
+        // and the supported list is the diagnostic a legacy client needs.
+        return response::create_error(
+                   req.id, error_code::method_not_found,
+                   "Method not found: " + req.method,
+                   json{{"supported", supported_mcp_versions(protocol_eras_)}})
+            .to_json();
+    }
+
+    if (protocol_eras_ != protocol_eras::legacy && req.method != "initialize" &&
+        req.params.is_object() && req.params.contains("_meta") &&
+        req.params["_meta"].is_object()) {
+        const json& meta = req.params["_meta"];
+        if (meta.contains(kMetaProtocolVersion)) {
+            const json& version = meta[kMetaProtocolVersion];
+            if (is_session_initialized(session_id)) {
+                // An initialized legacy session wins over modern _meta: the
+                // request rides the legacy path unchanged, below.
+            } else if (!version.is_string()) {
+                // Malformed _meta, not a version the server could be asked
+                // about: invalid params, not an unsupported version.
+                return response::create_error(
+                           req.id, error_code::invalid_params,
+                           "Invalid _meta: protocolVersion must be a string")
+                    .to_json();
+            } else if (is_modern_version(version)) {
+                if (req.is_notification()) {
+                    if (is_removed_modern_method(req.method)) {
+                        // A removed method under modern answers -32601 even
+                        // as a notification: JSON-RPC carries no reply to one,
+                        // so transports discard this; tests read it directly.
+                        return response::create_error(
+                                   req.id, error_code::method_not_found,
+                                   "Method not found: " + req.method)
+                            .to_json();
+                    }
+                    // Any other modern notification rides the legacy
+                    // notification machinery below, unchanged.
+                } else {
+                    return serve_modern_request(req, meta, session_id,
+                                                remote_addr);
+                }
+            } else {
+                // The versioning page: a server that does not implement the
+                // requested version (one unknown to it, or one it knows but
+                // has chosen not to support) MUST answer with an
+                // UnsupportedProtocolVersionError. Under the modern era the
+                // legacy versions are exactly that. A legacy version the
+                // server still serves (the "both" era) is not a modern
+                // request: the spec's dual-era fallback depends on it taking
+                // the legacy rules below as if the _meta were absent, so a
+                // probing client falls back to initialize naturally.
+                const std::string requested = version.get<std::string>();
+                const std::vector<std::string> supported =
+                    supported_mcp_versions(protocol_eras_);
+                if (std::find(supported.begin(), supported.end(), requested) ==
+                    supported.end()) {
+                    return response::create_error(
+                               req.id,
+                               error_code::unsupported_protocol_version,
+                               "Unsupported protocol version",
+                               unsupported_protocol_version_data(supported,
+                                                                 requested))
+                        .to_json();
+                }
+            }
+        }
+    }
+
     // Check if it is a notification
     if (req.is_notification()) {
         if (req.method == "notifications/initialized") {
@@ -3333,6 +3441,151 @@ json server::process_request(const request& req,
             "Unknown internal error"
         ).to_json();
     }
+}
+
+json server::serve_modern_request(const request& req, const json& meta,
+                                  const std::string& session_id,
+                                  const std::string& remote_addr) {
+    // The required keys of the modern _meta, checked before anything runs.
+    // A missing or malformed required field is invalid params; the version
+    // itself was already checked by the routing.
+    if (!meta.contains(kMetaClientCapabilities) ||
+        !meta[kMetaClientCapabilities].is_object()) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Missing required _meta field: "
+                   "io.modelcontextprotocol/clientCapabilities")
+            .to_json();
+    }
+    if (meta.contains(kMetaClientInfo) && !meta[kMetaClientInfo].is_object()) {
+        return response::create_error(
+                   req.id, error_code::invalid_params,
+                   "Invalid _meta: clientInfo must be an object")
+            .to_json();
+    }
+    if (is_removed_modern_method(req.method)) {
+        // The routing sends only requests here (notifications are answered
+        // above); a removed method under modern answers -32601.
+        return response::create_error(
+                   req.id, error_code::method_not_found,
+                   "Method not found: " + req.method)
+            .to_json();
+    }
+
+    // Find the registered method handler, the same single-lock lookup the
+    // legacy path uses.
+    context_method_handler handler;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = method_handlers_.find(req.method);
+        if (it != method_handlers_.end()) {
+            handler = it->second;
+        }
+    }
+    if (!handler) {
+        LOG_WARNING("Method not found: ", log_safe(req.method));
+        return response::create_error(
+                   req.id, error_code::method_not_found,
+                   "Method not found: " + req.method)
+            .to_json();
+    }
+
+    // In-flight tracking is per-request bookkeeping, not session state: it
+    // is created when the request starts and erased when it ends, keyed by
+    // the transport id the caller passed in. The modern path keeps the
+    // duplicate-id refusal and cancellability this way without writing
+    // anything a session owns.
+    const std::string rid = req.id.dump();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (in_flight_requests_[session_id].count(rid) != 0) {
+            return response::create_error(
+                req.id,
+                error_code::invalid_request,
+                "Duplicate request id"
+            ).to_json();
+        }
+        in_flight_requests_[session_id][rid] = false;
+    }
+    struct modern_in_flight_guard {
+        server& self;
+        const std::string& session_id;
+        const std::string& rid;
+        ~modern_in_flight_guard() {
+            std::lock_guard<std::mutex> lock(self.mutex_);
+            auto session = self.in_flight_requests_.find(session_id);
+            if (session != self.in_flight_requests_.end()) {
+                session->second.erase(rid);
+                if (session->second.empty()) {
+                    self.in_flight_requests_.erase(session);
+                }
+            }
+        }
+    } guard{*this, session_id, rid};
+
+    try {
+        LOG_INFO("Calling modern method handler: ", log_safe(req.method));
+        json result = handler(
+            req.params, make_modern_context(req, meta, session_id, remote_addr));
+        LOG_INFO("Modern method call successful: ", log_safe(req.method));
+        return response::create_success(req.id, result).to_json();
+    } catch (const mcp_exception& e) {
+        // Same mapping as the legacy path, data payload included.
+        LOG_ERROR("MCP exception: ", log_safe(e.what()), ", code: ",
+                  static_cast<int>(e.code()));
+        return response::create_error(
+            req.id,
+            e.code(),
+            mcp_exception_message(e, expose_error_details_, "Internal error"),
+            e.data()
+        ).to_json();
+    } catch (const std::exception& e) {
+        LOG_ERROR("Exception while processing modern request: ",
+                  log_safe(e.what()));
+        return response::create_error(
+            req.id,
+            error_code::internal_error,
+            expose_error_details_ ? "Internal error: " + std::string(e.what())
+                                  : "Internal error"
+        ).to_json();
+    } catch (...) {
+        LOG_ERROR("Unknown exception while processing modern request");
+        return response::create_error(
+            req.id,
+            error_code::internal_error,
+            "Unknown internal error"
+        ).to_json();
+    }
+}
+
+request_context server::make_modern_context(const request& req, const json& meta,
+                                            const std::string& session_id,
+                                            const std::string& remote_addr) const {
+    // Filled from the request's own _meta only — never from session state,
+    // which a modern request does not have. The session id keeps the
+    // transport's id (stdio reply routing and in-flight keying need it) but
+    // belongs to no session.
+    request_context ctx;
+    ctx.session_id = session_id;
+    ctx.remote_addr = remote_addr;
+    ctx.request_id = req.id;
+    ctx.meta = meta;
+    ctx.modern_request = true;
+    ctx.protocol_version = meta[kMetaProtocolVersion].get<std::string>();
+    ctx.client_capabilities = meta[kMetaClientCapabilities];
+    if (meta.contains(kMetaClientInfo)) {
+        const json& info = meta[kMetaClientInfo];
+        if (info.contains("name") && info["name"].is_string()) {
+            ctx.client_name = info["name"].get<std::string>();
+        }
+        if (info.contains("version") && info["version"].is_string()) {
+            ctx.client_version = info["version"].get<std::string>();
+        }
+    }
+    // principal stays empty: a modern request has no session binding.
+    // request_log_level stays empty until _meta carries a valid logLevel;
+    // the modern log machinery filters by it instead of the session level.
+    return ctx;
 }
 
 // The disconnect twin of notifications/cancelled: a streamed reply whose

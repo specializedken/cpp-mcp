@@ -19,9 +19,11 @@
 #include "httplib.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -70,6 +72,15 @@ struct request_context {
     std::string remote_addr;
     json request_id;
     json meta = json::object();
+    // True when the request was routed through the 2026-07-28 stateless
+    // path: it carries the modern per-request _meta and belongs to no
+    // legacy session. Session-keyed bookkeeping (the tools/call counter,
+    // session log levels) must skip such requests.
+    bool modern_request = false;
+    // The request's _meta logLevel, present only on a modern request whose
+    // _meta carries it. send_log filters by it instead of the session level,
+    // and sends nothing for a modern request without it.
+    std::optional<std::string> request_log_level;
 
     bool has_session() const { return !session_id.empty(); }
 };
@@ -658,6 +669,41 @@ public:
          */
         bool require_accept_header{ true };
 
+        /**
+         * Which protocol eras the server serves. The default, both, serves
+         * the 2026-07-28 revision and the legacy eras concurrently: routing
+         * reacts only to the modern per-request _meta, so legacy clients that
+         * never send it are unaffected. modern refuses initialize (a legacy
+         * client gets a diagnostic error instead); legacy ignores modern _meta
+         * and serves every request by the legacy rules.
+         */
+        protocol_eras protocol_eras{ protocol_eras::both };
+
+        /**
+         * Cache lifetime advertised on complete cacheable results (server/
+         * discover, the four list methods, resources/read), in milliseconds.
+         * 0 means immediately stale. Negative values are never emitted.
+         */
+        std::int64_t cache_ttl_ms{ 0 };
+
+        /**
+         * Cache scope advertised on the same results: "public" (no user-
+         * specific data, shareable across authorization contexts) or
+         * "private" (per authorization context, the default). It is the same
+         * on every page of a list, as the caching spec requires.
+         */
+        std::string cache_scope{ "private" };
+
+        /**
+         * Per-method cache settings. A method entry replaces only the fields
+         * it sets; anything absent falls back to cache_ttl_ms / cache_scope.
+         */
+        struct cache_override {
+            std::optional<std::int64_t> ttl_ms;
+            std::optional<std::string> scope;
+        };
+        std::unordered_map<std::string, cache_override> cache_overrides;
+
         /** Include exception details in protocol errors. Keep false for untrusted clients. */
         bool expose_error_details{ false };
 
@@ -1180,6 +1226,12 @@ private:
     // handle_mcp_post, so a stalled call holds its slot until it returns.
     unsigned int max_concurrent_calls_ = 32;
     std::atomic<size_t> concurrent_calls_{0};
+    // Copied from the configuration in the constructor and read-only after:
+    // era routing and the cache hints on modern results.
+    protocol_eras protocol_eras_{protocol_eras::both};
+    std::int64_t cache_ttl_ms_{0};
+    std::string cache_scope_{"private"};
+    std::unordered_map<std::string, configuration::cache_override> cache_overrides_;
 
     // Try to take a concurrent-call slot. Returns true if one was taken; the
     // caller must release it (see call_slot_guard in the .cpp) on every exit.
@@ -1321,7 +1373,17 @@ private:
     json process_request(const request& req,
                          const std::string& session_id,
                          const std::string& remote_addr = "");
-    
+
+    // Serve a request carrying the modern per-request _meta, statelessly:
+    // no initialize gate, no session lookup and no session state. The
+    // in-flight entry is per-request bookkeeping keyed by the transport id
+    // (so duplicate ids and cancellation keep working); it is gone when the
+    // request ends.
+    json serve_modern_request(const request& req,
+                              const json& meta,
+                              const std::string& session_id,
+                              const std::string& remote_addr);
+
     // The disconnect twin of notifications/cancelled: marks a request
     // cancelled, but only while it is still in flight. A streamed reply
     // whose provider found the peer gone uses this to wind the handler
@@ -1352,6 +1414,14 @@ private:
     request_context make_request_context(const request& req,
                                          const std::string& session_id,
                                          const std::string& remote_addr) const;
+
+    // Assemble the request_context for a modern request: filled from the
+    // request's own _meta only. Never reads session state, so it must not
+    // be used for requests on legacy sessions.
+    request_context make_modern_context(const request& req,
+                                        const json& meta,
+                                        const std::string& session_id,
+                                        const std::string& remote_addr) const;
 
     // Adapt a legacy (params, session_id) handler onto the context form.
     static context_method_handler adapt_legacy(method_handler handler) {

@@ -63,6 +63,14 @@ struct server_test_access {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_log_levels_.size();
     }
+    // In-flight bookkeeping for one transport id. The modern path keys its
+    // per-request entries here too (E1); after a request completes the
+    // table holds no entry for it, which is what the no-state tests assert.
+    static size_t in_flight_entries(server &srv, const std::string &sid) {
+        std::lock_guard<std::mutex> lock(srv.mutex_);
+        auto it = srv.in_flight_requests_.find(sid);
+        return it == srv.in_flight_requests_.end() ? 0 : it->second.size();
+    }
     static bool wait_for_stop_completion(server &srv) {
         std::unique_lock<std::mutex> lock(srv.stop_mutex_);
         return srv.stop_cv_.wait_for(lock, std::chrono::seconds(3),

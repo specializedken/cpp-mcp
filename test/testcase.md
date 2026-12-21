@@ -406,12 +406,15 @@ Testcases collected from https://spec.modelcontextprotocol.io/specification/2024
 
 #### Resource Error (Not Found)
 
+Resource not found is `-32602` in every protocol era; the retired `-32002`
+(2025-11-25 and earlier) is never emitted.
+
 ```json
 {
   "jsonrpc": "2.0",
   "id": 5,
   "error": {
-    "code": -32002,
+    "code": -32602,
     "message": "Resource not found",
     "data": {
       "uri": "file:///nonexistent.txt"
