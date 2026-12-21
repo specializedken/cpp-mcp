@@ -676,6 +676,62 @@ TEST_F(StreamedCapTest, CapRefusesSecondStreamedCall) {
 }
 
 // ===========================================================================
+// (d) Disconnect cancels
+// ===========================================================================
+
+// A client that closes the stream mid-call cancels the request: the handler
+// observes is_cancelled() within a deadline, the slot is freed, and a new
+// streamed call is admitted at cap 1.
+TEST_F(StreamedCapTest, DisconnectCancelsRequestAndFreesSlot) {
+    auto sid = init_session(*cli_, port_);
+    ASSERT_FALSE(sid.empty()) << "session setup failed";
+
+    // The cancel-waiter sends one progress event (proof the handler runs
+    // and holds the slot), then polls is_cancelled() until its deadline.
+    raw_stream post;
+    ASSERT_TRUE(post.open(
+        port_, post_request(port_, sid,
+                            streamed_call_request(71, "cancel-waiter", "tok-disc").dump())))
+        << post.fail_reason();
+    ASSERT_TRUE(wait_for_event_frame(post, std::chrono::seconds(5)))
+        << "the streamed reply must start";
+    EXPECT_EQ(server_test_access::active_call_slots(*srv_), 1u);
+
+    // The client goes away: closing the socket is a disconnect as far as
+    // the provider is concerned.
+    post.reset();
+
+    // The handler must observe the cancellation within a deadline.
+    const auto cancel_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!handler_cancelled_.load() &&
+           std::chrono::steady_clock::now() < cancel_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(handler_cancelled_.load())
+        << "a disconnect must cancel the running handler";
+
+    // The slot is freed once the handler returns.
+    const auto slot_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (server_test_access::active_call_slots(*srv_) != 0 &&
+           std::chrono::steady_clock::now() < slot_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(server_test_access::active_call_slots(*srv_), 0u);
+
+    // And a new streamed call is admitted at cap 1.
+    raw_stream second;
+    ASSERT_TRUE(second.open(
+        port_, post_request(port_, sid,
+                            streamed_call_request(72, "gated", "tok-disc2").dump())))
+        << "a freed slot must admit a new streamed call";
+    ASSERT_TRUE(wait_for_event_frame(second, std::chrono::seconds(5)))
+        << "the new streamed call must start";
+    open_gate();
+}
+
+// ===========================================================================
 // (f) stop() during a streamed call
 // ===========================================================================
 

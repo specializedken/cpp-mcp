@@ -2871,6 +2871,9 @@ void server::dispatch_streamed_call(const request& mcp_req,
         token_key += mcp_req.params["_meta"]["progressToken"].dump();
     }
     const std::string id_key = "i:" + mcp_req.id.dump();
+    // The bare id as process_request keys in-flight tracking: the provider
+    // below marks this request cancelled when it finds the peer gone.
+    const std::string request_id = mcp_req.id.dump();
 
     auto stream = std::make_shared<event_dispatcher>();
     switch (register_stream_route(session_id, token_key, id_key, stream)) {
@@ -2948,7 +2951,7 @@ void server::dispatch_streamed_call(const request& mcp_req,
 
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, session_id, stream](size_t, httplib::DataSink& sink) {
+        [this, session_id, request_id, stream](size_t, httplib::DataSink& sink) {
             // Drain the request's queue until the final response went out,
             // the peer is gone, or the server is stopping. wait_event()
             // returns false on all of those; is_finished() tells the clean
@@ -2977,7 +2980,25 @@ void server::dispatch_streamed_call(const request& mcp_req,
                 return true;
             }
             // Abnormal end (peer gone, dispatcher closed, stopping): the
-            // handler's result, whenever it comes, is dropped.
+            // handler's result, whenever it comes, is dropped — finish()
+            // refuses on a closed stream.
+            //
+            // A dead peer while the server is still up is a disconnect:
+            // mark the request cancelled the way notifications/cancelled
+            // does, so a handler still running sees is_cancelled() and can
+            // wind down. A session close erases the in-flight entry before
+            // it closes the stream, so the mark is a no-op there — same as
+            // before streamed replies, where closing a session does not
+            // cancel a running call. The slot is given back when the
+            // handler returns, even if that is long after this point.
+            //
+            // Accepted limitation: a client that vanishes before this
+            // provider's first wait_event never gets probed. The handler
+            // then runs to completion and its result is dropped on the
+            // dead-socket write instead.
+            if (running_) {
+                mark_request_cancelled(session_id, request_id);
+            }
             return false;
         });
 }
@@ -3308,6 +3329,26 @@ json server::process_request(const request& req,
             error_code::internal_error,
             "Unknown internal error"
         ).to_json();
+    }
+}
+
+// The disconnect twin of notifications/cancelled: a streamed reply whose
+// provider found the peer gone marks the request cancelled here, so a
+// handler still running sees is_cancelled() and can wind down. Only a
+// request that is still in flight can be marked — one that already
+// finished is gone from the table, and a session close erases the whole
+// session entry first, which makes a later mark a no-op (a session close
+// does not cancel a running call, same as before streamed replies).
+void server::mark_request_cancelled(const std::string& session_id,
+                                    const std::string& request_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto session = in_flight_requests_.find(session_id);
+    if (session == in_flight_requests_.end()) {
+        return;
+    }
+    auto running = session->second.find(request_id);
+    if (running != session->second.end()) {
+        running->second = true;
     }
 }
 
@@ -4307,6 +4348,33 @@ void server::close_session(const std::string& session_id) {
         in_flight_requests_.erase(session_id);
         // Copy cleanup handlers so we can invoke them without holding the lock.
         cleanup_handlers_copy = session_cleanup_handler_;
+    }
+
+    // Take this session's streamed routes out of the routing table and close
+    // them outside the locks: a streamed call whose session goes away
+    // mid-call must not leak its route or its dispatcher. The in-flight
+    // entry was erased above, so a provider waking on one of these closes
+    // finds nothing to cancel — a session close does not cancel a running
+    // call, same as before streamed replies. Idempotent: the sweep in
+    // stop_impl() has usually already taken the whole table by now.
+    std::vector<std::shared_ptr<event_dispatcher>> routes_to_close;
+    {
+        std::lock_guard<std::mutex> lock(stream_routes_mutex_);
+        auto routes_it = stream_routes_.find(session_id);
+        if (routes_it != stream_routes_.end()) {
+            for (const auto& [key, route] : routes_it->second) {
+                (void)key;
+                routes_to_close.push_back(route);
+            }
+            stream_routes_.erase(routes_it);
+        }
+    }
+    for (const auto& route : routes_to_close) {
+        // The same stream may sit under both route keys; close() is an
+        // idempotent exchange.
+        if (route && !route->is_closed()) {
+            route->close();
+        }
     }
 
     // Close dispatcher outside the lock so threads waiting in wait_event

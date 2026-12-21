@@ -1322,6 +1322,14 @@ private:
                          const std::string& session_id,
                          const std::string& remote_addr = "");
     
+    // The disconnect twin of notifications/cancelled: marks a request
+    // cancelled, but only while it is still in flight. A streamed reply
+    // whose provider found the peer gone uses this to wind the handler
+    // down; a session close erases the in-flight entry first, so marking
+    // after a close is a no-op.
+    void mark_request_cancelled(const std::string& session_id,
+                                const std::string& request_id);
+    
     // Handle initialization request
     json handle_initialize(const request& req,
                            const std::string& session_id,
