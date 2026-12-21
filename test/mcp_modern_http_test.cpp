@@ -1413,4 +1413,160 @@ TEST_F(ModernRegistrationTest, ValidAnnotationsAreAccepted) {
                true, "ok2");
 }
 
+// ---------------------------------------------------------------------------
+// GET and DELETE under the eras
+// ---------------------------------------------------------------------------
+
+TEST_F(ModernHttpTest, GetAndDeleteAre405UnderTheModernEra) {
+    std::mutex m;
+    std::vector<std::string> sessions_seen;
+    start([](server::configuration& c) { c.protocol_eras = protocol_eras::modern; });
+    srv_->set_auth_handler([&](const std::string&, const std::string& sid) {
+        std::lock_guard<std::mutex> lk(m);
+        sessions_seen.push_back(sid);
+        return true;
+    });
+    for (const bool with_session : {false, true}) {
+        httplib::Headers h;
+        h.emplace("Authorization", "Bearer t");
+        h.emplace("Last-Event-ID", "3");
+        if (with_session) h.emplace("Mcp-Session-Id", "some-session");
+        auto g = cli_->Get("/mcp", h);
+        ASSERT_TRUE(g);
+        EXPECT_EQ(g->status, 405);
+        EXPECT_EQ(g->get_header_value("Allow"), "POST, OPTIONS");
+        EXPECT_EQ(code_of(g), -32600);
+        EXPECT_EQ(body_of(g)["id"], nullptr);
+        auto d = cli_->Delete("/mcp", h);
+        ASSERT_TRUE(d);
+        EXPECT_EQ(d->status, 405);
+        EXPECT_EQ(d->get_header_value("Allow"), "POST, OPTIONS");
+    }
+    // Auth still runs first, and never sees a session id.
+    auto unauth = cli_->Get("/mcp");
+    ASSERT_TRUE(unauth);
+    EXPECT_EQ(unauth->status, 401);
+    std::lock_guard<std::mutex> lk(m);
+    for (const auto& sid : sessions_seen) EXPECT_EQ(sid, "");
+}
+
+TEST_F(ModernHttpTest, GetAndDeleteServeLegacySessionsOnlyUnderBoth) {
+    start();
+    auto g = cli_->Get("/mcp", {{"Accept", "text/event-stream"}});
+    ASSERT_TRUE(g);
+    EXPECT_EQ(g->status, 400);  // no session: unchanged
+    auto g2 = cli_->Get("/mcp", {{"Mcp-Session-Id", "nope"}});
+    ASSERT_TRUE(g2);
+    EXPECT_EQ(g2->status, 404);
+    auto d = cli_->Delete("/mcp", {{"Mcp-Session-Id", "nope"}});
+    ASSERT_TRUE(d);
+    EXPECT_EQ(d->status, 404);
+}
+
+// ---------------------------------------------------------------------------
+// CORS
+// ---------------------------------------------------------------------------
+
+class ModernCorsTest : public ModernMirrorTest {
+protected:
+    httplib::Result preflight(const std::string& requested = "") {
+        httplib::Headers h = {{"Origin", "http://127.0.0.1:3000"},
+                              {"Access-Control-Request-Method", "POST"}};
+        if (!requested.empty()) h.emplace("Access-Control-Request-Headers", requested);
+        return cli_->Options("/mcp", h);
+    }
+    static bool lists(const std::string& list, const std::string& name) {
+        std::string l = ", " + list + ",";
+        std::string n = ", " + name + ",";
+        auto lower = [](std::string x) {
+            for (auto& c : x) c = (char)std::tolower((unsigned char)c);
+            return x;
+        };
+        return lower(l).find(lower(n)) != std::string::npos;
+    }
+};
+
+TEST_F(ModernCorsTest, PreflightEchoesTheAllowedIntersection) {
+    start();
+    auto res = preflight("Content-Type, Mcp-Method, mcp-name, Mcp-Param-Region, Mcp-Param-Deep, "
+                         "Mcp-Param-Unknown, X-Evil, Mcp-Session-Id, MCP-Protocol-Version");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 204);
+    const std::string allow = res->get_header_value("Access-Control-Allow-Headers");
+    for (const char* ok : {"Content-Type", "Mcp-Method", "mcp-name", "Mcp-Param-Region",
+                           "Mcp-Param-Deep", "Mcp-Session-Id", "MCP-Protocol-Version"})
+        EXPECT_TRUE(lists(allow, ok)) << ok << " in " << allow;
+    for (const char* bad : {"Mcp-Param-Unknown", "X-Evil"})
+        EXPECT_FALSE(lists(allow, bad)) << bad << " in " << allow;
+    EXPECT_NE(res->get_header_value("Vary").find("Access-Control-Request-Headers"),
+              std::string::npos);
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Origin"), "http://127.0.0.1:3000");
+}
+
+TEST_F(ModernCorsTest, WithoutRequestedHeadersTheStaticListAnswers) {
+    start();
+    auto res = preflight();
+    ASSERT_TRUE(res);
+    const std::string allow = res->get_header_value("Access-Control-Allow-Headers");
+    for (const char* ok : {"Authorization", "Content-Type", "Accept", "Mcp-Session-Id",
+                           "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"})
+        EXPECT_TRUE(lists(allow, ok)) << ok << " in " << allow;
+}
+
+TEST_F(ModernCorsTest, ModernEraDropsTheSessionHeaderAndTheOtherMethods) {
+    start([](server::configuration& c) { c.protocol_eras = protocol_eras::modern; });
+    auto res = preflight("Mcp-Session-Id, Mcp-Method, Mcp-Param-Region");
+    ASSERT_TRUE(res);
+    const std::string allow = res->get_header_value("Access-Control-Allow-Headers");
+    EXPECT_FALSE(lists(allow, "Mcp-Session-Id")) << allow;
+    EXPECT_TRUE(lists(allow, "Mcp-Method"));
+    EXPECT_TRUE(lists(allow, "Mcp-Param-Region"));
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Methods"), "POST, OPTIONS");
+    auto plain = preflight();
+    EXPECT_FALSE(lists(plain->get_header_value("Access-Control-Allow-Headers"), "Mcp-Session-Id"));
+}
+
+TEST_F(ModernCorsTest, LegacyEraKeepsItsFixedList) {
+    start([](server::configuration& c) { c.protocol_eras = protocol_eras::legacy; });
+    auto res = preflight("Mcp-Method, Content-Type");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Headers"),
+              "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Methods"), "GET, POST, DELETE, OPTIONS");
+}
+
+TEST_F(ModernCorsTest, ModernResponsesExposeNoSessionId) {
+    start();
+    json body = call_request("echo");
+    auto h = std_headers(body);
+    h.emplace("Origin", "http://127.0.0.1:3000");
+    auto res = post(body, h);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+    EXPECT_EQ(res->get_header_value("Access-Control-Allow-Origin"), "http://127.0.0.1:3000");
+    EXPECT_EQ(res->get_header_value("Access-Control-Expose-Headers"), "Retry-After");
+    // The legacy path still exposes its headers.
+    httplib::Headers lh = {{"Content-Type", "application/json"},
+                           {"Accept", "application/json, text/event-stream"},
+                           {"Origin", "http://127.0.0.1:3000"}};
+    json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                 {"params", {{"protocolVersion", MCP_VERSION},
+                             {"clientInfo", {{"name", "L"}, {"version", "1"}}},
+                             {"capabilities", json::object()}}}};
+    auto ires = cli_->Post("/mcp", lh, init.dump(), "application/json");
+    ASSERT_TRUE(ires);
+    EXPECT_NE(ires->get_header_value("Access-Control-Expose-Headers").find("Mcp-Session-Id"),
+              std::string::npos);
+    httplib::Headers dh = {{"Mcp-Session-Id", ires->get_header_value("Mcp-Session-Id")}};
+    cli_->Delete("/mcp", dh);
+}
+
+TEST_F(ModernCorsTest, ForeignOriginIsStill403) {
+    start();
+    auto res = cli_->Options("/mcp", {{"Origin", "https://evil.example"},
+                                      {"Access-Control-Request-Method", "POST"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 403);
+}
+
 }  // namespace

@@ -1234,7 +1234,11 @@ bool server::start(bool blocking) {
 
     // Setup CORS handling
     http_server_->Options(".*", [this](const httplib::Request& req, httplib::Response& res) {
-        set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS");
+        // Under the modern era only POST exists; the preflight says so.
+        const bool modern_only = protocol_eras_ == protocol_eras::modern;
+        set_cors_headers(req, res,
+                         modern_only ? "POST, OPTIONS" : "GET, POST, DELETE, OPTIONS",
+                         modern_only);
         res.status = 204; // No Content
     });
 
@@ -2592,16 +2596,65 @@ void server::set_cors_headers(const httplib::Request& req,
         return;  // no browser (or a refused one): no CORS headers
     }
 
+    // Allow-Headers. The legacy era keeps its fixed list. Otherwise the
+    // allowed set is the static names plus every Mcp-Param-* a registered
+    // tool can mirror; a preflight is answered with the requested headers
+    // that are in that set (in the request's spelling) so the response stays
+    // bounded and reflects nothing outside it. Allow-Headers has no wildcard
+    // prefix, so "Mcp-Param-*" cannot be listed.
+    std::string vary = "Origin";
+    std::string allow_headers =
+        "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version";
+    if (protocol_eras_ != protocol_eras::legacy) {
+        std::vector<std::string> allowed = {"Authorization", "Content-Type", "Accept",
+                                            "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"};
+        if (protocol_eras_ != protocol_eras::modern) {
+            allowed.insert(allowed.begin() + 3, "Mcp-Session-Id");
+        }
+        const std::string requested = req.get_header_value("Access-Control-Request-Headers");
+        if (requested.empty()) {
+            allow_headers.clear();
+            for (const auto& name : allowed) {
+                allow_headers += (allow_headers.empty() ? "" : ", ") + name;
+            }
+        } else {
+            for (const auto& entry : snapshot()->tool_headers) {
+                for (const auto& param : entry.second) {
+                    allowed.push_back(param.header);
+                }
+            }
+            allow_headers.clear();
+            size_t pos = 0;
+            while (pos <= requested.size()) {
+                size_t comma = requested.find(',', pos);
+                if (comma == std::string::npos) comma = requested.size();
+                std::string name = requested.substr(pos, comma - pos);
+                const size_t b = name.find_first_not_of(" \t");
+                const size_t e = name.find_last_not_of(" \t");
+                name = b == std::string::npos ? "" : name.substr(b, e - b + 1);
+                if (!name.empty() &&
+                    std::any_of(allowed.begin(), allowed.end(),
+                                [&](const std::string& a) { return iequals(a, name); })) {
+                    allow_headers += (allow_headers.empty() ? "" : ", ") + name;
+                }
+                pos = comma + 1;
+            }
+            vary += ", Access-Control-Request-Headers";
+        }
+    }
+
     if (std::find(allowed_origins_.begin(), allowed_origins_.end(), "*") !=
         allowed_origins_.end()) {
         res.set_header("Access-Control-Allow-Origin", "*");
+        if (vary != "Origin") res.set_header("Vary", "Access-Control-Request-Headers");
     } else {
         res.set_header("Access-Control-Allow-Origin", origin);
-        res.set_header("Vary", "Origin");
+        res.set_header("Vary", vary);
     }
     res.set_header("Access-Control-Allow-Methods", methods);
-    res.set_header("Access-Control-Allow-Headers",
-                   "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
+    if (!allow_headers.empty()) {
+        res.set_header("Access-Control-Allow-Headers", allow_headers);
+    }
     // A modern response has no session id and no version header to expose;
     // the one header a browser client needs is the cap's Retry-After.
     res.set_header("Access-Control-Expose-Headers",
@@ -2789,7 +2842,8 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     const bool modern_header = protocol_eras_ != protocol_eras::legacy &&
                                is_modern_version(header_version);
     const bool ignore_session = modern_header || protocol_eras_ == protocol_eras::modern;
-    set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS", modern_header);
+    set_cors_headers(req, res, "GET, POST, DELETE, OPTIONS",
+                     modern_header || protocol_eras_ == protocol_eras::modern);
 
     // Get or create session
     std::string session_id = ignore_session ? "" : req.get_header_value("Mcp-Session-Id");
@@ -3795,12 +3849,22 @@ void server::dispatch_streamed_call(const request& mcp_req,
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
-    set_cors_headers(req, res, "GET, OPTIONS");
+    const bool modern_only = protocol_eras_ == protocol_eras::modern;
+    set_cors_headers(req, res, modern_only ? "POST, OPTIONS" : "GET, OPTIONS", modern_only);
 
-    std::string session_id = req.get_header_value("Mcp-Session-Id");
+    // Under the modern era there are no sessions: Mcp-Session-Id is ignored,
+    // even by the auth handler.
+    std::string session_id = modern_only ? "" : req.get_header_value("Mcp-Session-Id");
     const auto authorization = authorize_request(req, session_id);
     if (authorization.result.status != auth_status::authorized) {
         reject_authorization(res, authorization.result);
+        return;
+    }
+    if (modern_only) {
+        // The GET stream was removed in 2026-07-28; Last-Event-ID is never read.
+        res.set_header("Allow", "POST, OPTIONS");
+        set_jsonrpc_error(res, 405, nullptr, error_code::invalid_request,
+                          "Method not allowed: this server speaks 2026-07-28 only");
         return;
     }
 
@@ -3892,12 +3956,21 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
 }
 
 void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& res) {
-    set_cors_headers(req, res, "DELETE, OPTIONS");
+    const bool modern_only = protocol_eras_ == protocol_eras::modern;
+    set_cors_headers(req, res, modern_only ? "POST, OPTIONS" : "DELETE, OPTIONS",
+                     modern_only);
 
-    std::string session_id = req.get_header_value("Mcp-Session-Id");
+    std::string session_id = modern_only ? "" : req.get_header_value("Mcp-Session-Id");
     const auto authorization = authorize_request(req, session_id);
     if (authorization.result.status != auth_status::authorized) {
         reject_authorization(res, authorization.result);
+        return;
+    }
+    if (modern_only) {
+        // Sessions were removed in 2026-07-28: there is nothing to delete.
+        res.set_header("Allow", "POST, OPTIONS");
+        set_jsonrpc_error(res, 405, nullptr, error_code::invalid_request,
+                          "Method not allowed: this server speaks 2026-07-28 only");
         return;
     }
 
