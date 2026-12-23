@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstring>
 #include <iomanip>
 #include <random>
@@ -90,6 +91,10 @@ constexpr const char* kMetaClientInfo = "io.modelcontextprotocol/clientInfo";
 constexpr const char* kMetaLogLevel = "io.modelcontextprotocol/logLevel";
 constexpr const char* kMetaServerInfo = "io.modelcontextprotocol/serverInfo";
 constexpr const char* kMetaSubscriptionId = "io.modelcontextprotocol/subscriptionId";
+
+// How long stop() lets a stdio client take nothing before it gives up on
+// writing to it.
+constexpr std::chrono::milliseconds kStdioStopStall{1000};
 
 // Methods the 2026-07-28 revision removed from the core: sessions and the
 // initialize handshake, ping, session logging, roots notifications, resource
@@ -5825,6 +5830,9 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
             if (pfds[1].revents != 0) {
                 break;  // stop() rang the bell
             }
+            if (pfds[0].revents == 0) {
+                continue;  // nothing to read: a read() here would block
+            }
             // POLLIN, POLLHUP or POLLERR all resolve to a read: bytes extend
             // the buffer, 0 bytes is the EOF that ends the loop.
             const ssize_t n = ::read(in_fd, chunk, sizeof(chunk));
@@ -6081,19 +6089,53 @@ void server::stdio_write_line(const std::string& payload) {
     std::string out = payload;
     out.push_back('\n');
     size_t total = 0;
+#ifndef _WIN32
+    // Set while a stop() is waiting and the client takes nothing.
+    std::optional<std::chrono::steady_clock::time_point> stalled_since;
+#endif
     while (total < out.size()) {
 #ifdef _WIN32
         const int n = _write(stdio_out_fd_, out.data() + total,
                              static_cast<unsigned int>(out.size() - total));
 #else
-        const ssize_t n = ::write(stdio_out_fd_, out.data() + total,
-                                  out.size() - total);
+        // Wait for room in short rounds instead of inside write(), which a
+        // client that stopped reading would block forever, and stop() with
+        // it. Without a stop() the wait is as long as the client needs.
+        struct pollfd pfd;
+        pfd.fd = stdio_out_fd_;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (::poll(&pfd, 1, 100) == 0) {
+            if (stdio_stop_requested_.load()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!stalled_since) {
+                    stalled_since = now;
+                } else if (now - *stalled_since >= kStdioStopStall) {
+                    // The rest of this line is lost. Nothing may follow a
+                    // partial line, so the writer is dead from here on.
+                    stdio_writer_dead_ = true;
+                    LOG_WARNING("start_stdio: the client is not reading; "
+                                "dropping unwritten output to stop");
+                    return;
+                }
+            }
+            continue;
+        }
+        // Ready, or an error that write() will report. A pipe that polls
+        // writable has room for PIPE_BUF bytes, so this much cannot block.
+        const ssize_t n =
+            ::write(stdio_out_fd_, out.data() + total,
+                    std::min<size_t>(out.size() - total, PIPE_BUF));
 #endif
         if (n > 0) {
             total += static_cast<size_t>(n);
+#ifndef _WIN32
+            stalled_since.reset();
+#endif
             continue;
         }
-        if (n < 0 && errno == EINTR) {
+        // EAGAIN: the host gave us a non-blocking descriptor.
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             continue;
         }
         // EPIPE and friends: the client is gone. Latch dead so nothing
