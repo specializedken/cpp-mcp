@@ -10,13 +10,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
-#include <utility>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include "base64.hpp"
 #include "mcp_message.h"
@@ -900,6 +904,109 @@ TEST(RequestStateCallers, AnonymousAndAuthenticatedDoNotMix) {
     ASSERT_FALSE(named.empty());
     EXPECT_EQ(error_of(authed.call(with_state(count_params(), anonymous), "alice-1")), -32602);
     EXPECT_EQ(error_of(open_server.call(with_state(count_params(), named))), -32602);
+}
+
+namespace {
+
+// One caller on the legacy HTTP+SSE transport: requests go to /message, the
+// replies come back on the /sse stream. Never sends initialize, so requests
+// with the modern _meta are served as modern ones.
+class sse_caller {
+public:
+    sse_caller(int port, const std::string& token) : port_(port), stream_("127.0.0.1", port) {
+        stream_.set_read_timeout(10);
+        reader_ = std::thread([this, token] {
+            stream_.Get("/sse", auth(token), [this](const char* data, size_t n) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                received_.append(data, n);
+                changed_.notify_all();
+                return !done_;
+            });
+        });
+        const std::string line = line_with("/message?");
+        endpoint_ = line.substr(std::min(line.size(), line.find("/message?")));
+        EXPECT_FALSE(endpoint_.empty());
+    }
+    ~sse_caller() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_ = true;
+        }
+        stream_.stop();
+        reader_.join();
+    }
+
+    json call(const json& params, const std::string& token) {
+        const int id = ++last_id_;
+        httplib::Client cli("127.0.0.1", port_);
+        const auto res =
+            cli.Post(endpoint_, auth(token),
+                     modern_frame("tools/call", params, all_caps(), id).dump(),
+                     "application/json");
+        EXPECT_TRUE(res && res->status == 202);
+        const std::string line = line_with("\"id\":" + std::to_string(id) + ",");
+        return json::parse(line.substr(std::min(line.size(), line.find('{'))), nullptr, false);
+    }
+
+private:
+    static httplib::Headers auth(const std::string& token) {
+        return {{"Authorization", "Bearer " + token}};
+    }
+
+    // The first complete line holding text; empty after 3 seconds.
+    std::string line_with(const std::string& text) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        std::string line;
+        changed_.wait_for(lock, std::chrono::seconds(3), [&] {
+            const auto at = received_.find(text);
+            const auto end = at == std::string::npos ? at : received_.find('\r', at);
+            if (end == std::string::npos) return false;
+            const auto before = received_.rfind('\n', at);
+            const auto start = before == std::string::npos ? 0 : before + 1;
+            line = received_.substr(start, end - start);
+            return true;
+        });
+        return line;
+    }
+
+    int port_;
+    httplib::Client stream_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::string received_;
+    bool done_ = false;
+    std::string endpoint_;
+    int last_id_ = 0;
+    std::thread reader_;
+};
+
+}  // namespace
+
+// A modern request may arrive on the legacy /message endpoint. Its state is
+// bound to the caller there as well.
+TEST(RequestStateCallers, LegacyMessageEndpointBindsTheCaller) {
+    auto conf = stateful_conf();
+    conf.enable_legacy_sse_transport = true;
+    http_server h(conf, detailed_auth);
+    sse_caller alice(h.port, "alice-1");
+    sse_caller bob(h.port, "bob-1");
+
+    const json first = alice.call(count_params(), "alice-1");
+    const std::string state = first.value("/result/requestState"_json_pointer, "");
+    ASSERT_FALSE(state.empty()) << first.dump();
+    EXPECT_NE(state.find("\"sub\":\"alice\""), std::string::npos) << state;
+    const json retry = with_state(count_params(), state);
+    const int runs = h.runs.load();
+
+    const json stolen = bob.call(retry, "bob-1");
+    EXPECT_EQ(error_of(stolen), -32602) << stolen.dump();
+    EXPECT_EQ(stolen.value("/error/message"_json_pointer, ""), kBadState);
+    EXPECT_EQ(h.runs.load(), runs);
+
+    // The same principal with a refreshed token, here and on /mcp.
+    EXPECT_TRUE(alice.call(retry, "alice-2").contains("result"));
+    EXPECT_TRUE(h.call(retry, "alice-2").contains("result"));
+    EXPECT_EQ(error_of(h.call(retry, "bob-1")), -32602);
 }
 
 TEST(RequestStateCallers, APrincipalThatLooksLikeADigestDoesNotMatchAToken) {
