@@ -3671,7 +3671,8 @@ json server::modern_capabilities(const registry& reg) {
 }
 
 server::listen_outcome server::open_subscription(const request& req,
-                                                 const std::string& principal) {
+                                                 const std::string& principal,
+                                                 bool stdio) {
     listen_outcome out;
     const auto invalid = [&](const std::string& message) {
         out.error = response::create_error(req.id, error_code::invalid_params, message)
@@ -3713,6 +3714,7 @@ server::listen_outcome server::open_subscription(const request& req,
     auto sub = std::make_shared<subscription>();
     sub->id = req.id;
     sub->principal = principal;
+    sub->stdio = stdio;
     json agreed = json::object();
     const auto agree = [&](const char* name, const char* kind, bool& wanted) {
         wanted = filter.contains(name) && filter[name].get<bool>() &&
@@ -3753,8 +3755,16 @@ server::listen_outcome server::open_subscription(const request& req,
     sub->queue.push_back(wire(ack));
     const json result = finish_modern_result(
         req.method, json{{"_meta", subscription_meta}});
-    sub->final_messages.push_back(
-        wire(response::create_success(req.id, result).to_json()));
+    std::string closing = wire(response::create_success(req.id, result).to_json());
+    if (stdio) {
+        // Over stdio the server also says which request it tore down. One
+        // message, two lines: the id is free only once both are on the way.
+        closing += "\n" + wire({{"jsonrpc", "2.0"},
+                                {"method", "notifications/cancelled"},
+                                {"params", {{"requestId", req.id},
+                                            {"_meta", subscription_meta}}}});
+    }
+    sub->final_messages.push_back(std::move(closing));
 
     {
         std::lock_guard<std::mutex> lock(subscriptions_mutex_);
@@ -3804,6 +3814,7 @@ void server::end_all_subscriptions() {
         }
         sub->cv.notify_all();
     }
+    stdio_listen_cv_.notify_all();
 }
 
 void server::end_subscription(subscription& sub) {
@@ -3837,6 +3848,7 @@ void server::publish(const char* method, const std::string* uri,
             }
             sub->cv.notify_all();
         }
+        stdio_listen_cv_.notify_all();
     }
     if (overflowed > 0) {
         LOG_WARNING("Ending ", overflowed, " subscription(s): more than ",
@@ -3853,7 +3865,7 @@ void server::notify_resource_updated(const std::string& uri) {
 
 void server::dispatch_listen(const request& req, const std::string& principal,
                              httplib::Response& res) {
-    listen_outcome outcome = open_subscription(req, principal);
+    listen_outcome outcome = open_subscription(req, principal, false);
     if (!outcome.opened) {
         if (outcome.busy) {
             res.set_header("Retry-After", "1");
@@ -3876,6 +3888,97 @@ void server::dispatch_listen(const request& req, const std::string& principal,
         // Runs however the response ends, also when the provider was never
         // called, so the subscription cannot outlive its stream.
         [this, sub](bool) { close_subscription(sub); });
+}
+
+bool server::cancel_stdio_subscription(const json& id) {
+    const std::string key = id.dump();
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    const auto it = std::find_if(
+        subscriptions_.begin(), subscriptions_.end(),
+        [&](const auto& sub) { return sub->stdio && sub->id.dump() == key; });
+    if (it == subscriptions_.end()) {
+        return false;
+    }
+    subscriptions_.erase(it);
+    return true;
+}
+
+void server::drop_stdio_subscriptions() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> subscriptions_lock(subscriptions_mutex_);
+    for (const auto& sub : subscriptions_) {
+        if (sub->stdio) {
+            stdio_pending_.erase(sub->id.dump());
+        }
+    }
+    subscriptions_.erase(
+        std::remove_if(subscriptions_.begin(), subscriptions_.end(),
+                       [](const auto& sub) { return sub->stdio; }),
+        subscriptions_.end());
+}
+
+// Writes one message per subscription in turn. It waits for work and on its
+// own writes, never on anything else.
+void server::stdio_listen_writer() {
+    server_thread_scope scope(this);
+    size_t turn = 0;
+    while (true) {
+        std::shared_ptr<subscription> sub;
+        std::string message;
+        bool closing = false;
+        {
+            std::unique_lock<std::mutex> lock(subscriptions_mutex_);
+            const auto next = [&] {
+                const size_t count = subscriptions_.size();
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t at = (turn + i) % count;
+                    if (subscriptions_[at]->stdio && !subscriptions_[at]->queue.empty()) {
+                        sub = subscriptions_[at];
+                        turn = at + 1;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            bool found = false;
+            stdio_listen_cv_.wait(lock, [&] {
+                found = next();
+                return found || stdio_listen_stop_;
+            });
+            if (!found) {
+                return;  // stopping, and everything queued is written
+            }
+            message = std::move(sub->queue.front());
+            sub->queue.pop_front();
+            sub->ack_unsent = false;
+            closing = sub->ending && sub->queue.empty();
+        }
+        if (closing) {
+            // Free the id and the slot before the client can read the result.
+            // A cancel that got here first wins: nothing is written then.
+            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> subscriptions_lock(subscriptions_mutex_);
+            const auto it = std::find(subscriptions_.begin(), subscriptions_.end(), sub);
+            if (it == subscriptions_.end()) {
+                continue;
+            }
+            subscriptions_.erase(it);
+            stdio_pending_.erase(sub->id.dump());
+        }
+        stdio_write_line(message);
+    }
+}
+
+void server::join_stdio_listen_writer() {
+    if (!stdio_listen_thread_.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+        stdio_listen_stop_ = true;
+    }
+    stdio_listen_cv_.notify_all();
+    stdio_listen_thread_.join();
 }
 
 // Parks the HTTP worker for the life of the stream. It writes everything in
@@ -4474,7 +4577,9 @@ json server::process_request(const request& req,
                 // registers its entry. Unknown ids stay ignored.
                 if (session_id == stdio_session_id_) {
                     auto pending = stdio_pending_.find(rid);
-                    if (pending != stdio_pending_.end()) {
+                    if (cancel_stdio_subscription(req.params["requestId"])) {
+                        stdio_pending_.erase(rid);
+                    } else if (pending != stdio_pending_.end()) {
                         pending->second = true;
                     }
                 }
@@ -4668,6 +4773,20 @@ json server::serve_modern_request(const request& req, const json& meta,
                    req.id, error_code::method_not_found,
                    "Method not found: " + req.method)
             .to_json();
+    }
+
+    // A stdio listen is not a running handler: it opens its subscription
+    // here, on the reader, and reply_suppressed tells the caller that no
+    // reply is due. Over HTTP the transport never gets this far.
+    if (req.method == "subscriptions/listen" && session_id == stdio_session_id_ &&
+        reply_suppressed != nullptr) {
+        listen_outcome outcome = open_subscription(req, principal, true);
+        if (!outcome.opened) {
+            return outcome.error;
+        }
+        stdio_listen_cv_.notify_all();
+        *reply_suppressed = true;
+        return json::object();
     }
 
     // Find the registered method handler, the same single-lock lookup the
@@ -5752,6 +5871,9 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     // its cleanup hooks run exactly once, and stop() learns start_stdio has
     // returned. The descriptors belong to the caller and stay open.
     if (eof) {
+        // A listen never finishes by itself. Dropped first, so handlers that
+        // still run publish into nothing.
+        drop_stdio_subscriptions();
         thread_pool_.wait_idle();
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
@@ -5763,7 +5885,11 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         // wait_idle outside mutex_: running handlers need it for their
         // in-flight bookkeeping, and holding it here would deadlock them.
         thread_pool_.wait_idle();
+        // stop() has done this already; a failed poll has not.
+        end_all_subscriptions();
     }
+    // Writes the closing messages, if any, before the writer goes dead.
+    join_stdio_listen_writer();
     {
         std::lock_guard<std::mutex> lock(stdio_writer_mutex_);
         stdio_writer_dead_ = true;  // nothing writes to the fd afterwards
@@ -5881,6 +6007,28 @@ void server::stdio_handle_frame(const std::string& line) {
     if (!accepted) {
         stdio_write_error(req.id, error_code::invalid_request,
                           "Duplicate request id");
+        return;
+    }
+    // A modern listen never finishes on its own, so it takes no pool task.
+    // It goes through the same checks as any modern request, inline, which
+    // also puts it in place before a following cancel is read.
+    if (req.method == "subscriptions/listen" && protocol_eras_ != protocol_eras::legacy &&
+        !stdio_legacy_active() && req.params.is_object() &&
+        req.params.contains("_meta") && req.params["_meta"].is_object() &&
+        req.params["_meta"].contains(kMetaProtocolVersion)) {
+        if (!stdio_listen_thread_.joinable()) {
+            stdio_listen_thread_ = std::thread([this] { stdio_listen_writer(); });
+        }
+        bool opened = false;
+        const json result = process_request(req, stdio_session_id_, stdio_session_id_,
+                                            "", &opened);
+        if (!opened) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stdio_pending_.erase(pending_id);
+            }
+            stdio_write_line(wire(result));
+        }
         return;
     }
     // Requests are dispatched to the thread pool: replies go out as they

@@ -1385,6 +1385,8 @@ private:
         // when the subscription opens.
         std::vector<std::string> final_messages;
         bool ack_unsent = true;
+        // Written by the stdio writer thread instead of an HTTP worker.
+        bool stdio = false;
         // The final messages are queued: nothing more is accepted.
         bool ending = false;
         std::condition_variable cv;
@@ -1415,7 +1417,8 @@ private:
     // Validate a listen request and open its subscription, with the
     // acknowledgment queued.
     listen_outcome open_subscription(const request& req,
-                                     const std::string& principal);
+                                     const std::string& principal,
+                                     bool stdio);
     // Forget a subscription whose stream is gone.
     void close_subscription(const std::shared_ptr<subscription>& sub);
     // Queue a notification on every subscription that wants it. A full
@@ -1426,6 +1429,23 @@ private:
     static void end_subscription(subscription& sub);
     // Queue the closing messages of every subscription, for stop().
     void end_all_subscriptions();
+
+    // The stdio half of subscriptions/listen: no worker waits on a stream.
+    // One thread, started with the first listen, writes what the stdio
+    // subscriptions queue, so neither the reader nor a publisher blocks on
+    // a client that reads slowly.
+    void stdio_listen_writer();
+    // notifications/cancelled for a listen id: the subscription goes and
+    // nothing more is written for it. False when no listen has that id.
+    // Caller holds mutex_.
+    bool cancel_stdio_subscription(const json& id);
+    // EOF: the client is gone, so the subscriptions go silently.
+    void drop_stdio_subscriptions();
+    void join_stdio_listen_writer();
+    // Started and joined by the start_stdio() thread only.
+    std::thread stdio_listen_thread_;
+    std::condition_variable stdio_listen_cv_;
+    bool stdio_listen_stop_ = false;  // guarded by subscriptions_mutex_
 
     // The HTTP half of subscriptions/listen.
     void dispatch_listen(const request& req, const std::string& principal,
