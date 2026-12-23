@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <random>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -1076,7 +1077,8 @@ TEST(SecureDefaults, StaticFilesGoThroughGate) {
     // which runs after the pre-routing gate: a bad Origin or Host never
     // reaches the disk.
     const auto dir = std::filesystem::temp_directory_path() /
-                     ("mcp_gate_static_" + std::to_string(next_port()));
+                     ("mcp_gate_static_" + std::to_string(next_port()) + "_" +
+                      std::to_string(std::random_device{}()));
     std::filesystem::create_directories(dir);
     struct dir_guard {
         std::filesystem::path path;

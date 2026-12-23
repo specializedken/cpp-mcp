@@ -10,6 +10,7 @@
 #define MCP_MESSAGE_H
 
 #include <algorithm>
+#include <exception>
 #include <string>
 #include <vector>
 #include <map>
@@ -158,6 +159,35 @@ public:
 private:
     error_code code_;
     json data_;
+};
+
+// Thrown by a tool, prompt or resource handler to ask the client for more
+// input before the request can be completed (2026-07-28 multi-round-trip
+// requests). The client retries the request with its answers, which the
+// handler reads from request_context::input_responses.
+//
+// input_requests maps application-chosen keys to
+// {"method": ..., "params": ...} objects, the method being
+// elicitation/create, sampling/createMessage or roots/list; null or empty
+// asks for nothing. state is handed back, verified, as
+// request_context::request_state on the retry; null sends none. At least one
+// of the two must be present.
+//
+// Only tools/call, resources/read and prompts/get of a 2026-07-28 request can
+// ask. It is not an mcp_exception: a handler's catch (const std::exception&)
+// around the throw would swallow it.
+class input_required : public std::exception {
+public:
+    explicit input_required(json input_requests, json state = nullptr)
+        : input_requests_(std::move(input_requests)), state_(std::move(state)) {}
+
+    const json& input_requests() const noexcept { return input_requests_; }
+    const json& state() const noexcept { return state_; }
+    const char* what() const noexcept override { return "input required"; }
+
+private:
+    json input_requests_;
+    json state_;
 };
 
 // The data shapes the 2026-07-28 schema defines for the modern error codes,

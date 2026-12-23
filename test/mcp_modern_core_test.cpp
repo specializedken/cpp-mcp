@@ -858,11 +858,22 @@ TEST_F(ModernServerFixture, ResultTypeOnEveryModernResult) {
 
     // A resultType the handler set itself survives the finisher.
     srv_->register_method(
+        "test/own-type",
+        [](const json&, const request_context&) -> json {
+            return {{"resultType", "custom"}};
+        });
+    EXPECT_EQ(probe(118, "test/own-type")["resultType"], "custom");
+
+    // Except input_required, which only throwing mcp::input_required sends.
+    srv_->register_method(
         "test/input-required",
         [](const json&, const request_context&) -> json {
             return {{"resultType", "input_required"}};
         });
-    EXPECT_EQ(probe(118, "test/input-required")["resultType"], "input_required");
+    const json refused = server_test_access::process(
+        *srv_, request::from_json(modern_request(120, "test/input-required")), "");
+    ASSERT_TRUE(refused.contains("error")) << refused.dump();
+    EXPECT_EQ(refused["error"]["code"], -32603);
 
     // Legacy results are never touched: no resultType, no cache hints.
     start_legacy_session("s1");

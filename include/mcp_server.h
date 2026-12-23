@@ -14,6 +14,7 @@
 #include "mcp_tool.h"
 #include "mcp_thread_pool.h"
 #include "mcp_logger.h"
+#include "mcp_request_state.h"
 
 // Include the HTTP library
 #include "httplib.h"
@@ -97,6 +98,17 @@ struct request_context {
     // _meta carries it. send_log filters by it instead of the session level,
     // and sends nothing for a modern request without it.
     std::optional<std::string> request_log_level;
+    // The client's answers to an earlier input_required, keyed as the handler
+    // asked; empty when the request carries none. They are client input and
+    // prove nothing: any request may carry any answers, asked for or not. A
+    // handler that needs to know what it asked puts that in the state.
+    json input_responses = json::object();
+    // The state the handler passed to input_required, verified; null when the
+    // request carries none.
+    json request_state;
+    // True when the request carries inputResponses or requestState. The client
+    // decides that, so it proves nothing either.
+    bool is_retry = false;
 
     // True when the request belongs to a legacy session. A modern request
     // never does, even though session_id carries the transport's key for it
@@ -110,6 +122,12 @@ struct request_context {
 using context_method_handler = std::function<json(const json&, const request_context&)>;
 using context_tool_handler = context_method_handler;
 using context_prompt_handler = context_method_handler;
+// A resource template handler that sees the request: the URI, the values the
+// template captured from it, and the request context.
+using context_resource_template_handler = std::function<json(
+    const std::string& uri,
+    const std::map<std::string, std::string>& uri_params,
+    const request_context& ctx)>;
 
 // Legacy (params, session_id) signatures. Still accepted everywhere; they are
 // adapted onto the context form at registration.
@@ -770,6 +788,26 @@ public:
          */
         size_t max_resource_subscriptions{ 256 };
 
+        /**
+         * Protects the state a handler passes to mcp::input_required. Without
+         * one the server sends no state and accepts none: such a request is
+         * answered -32603, and a requestState from a client -32602.
+         */
+        std::shared_ptr<mcp::request_state_codec> request_state_codec;
+
+        /**
+         * How long a requestState is accepted after it is sent, in seconds.
+         * 0 means it has already expired.
+         */
+        unsigned int request_state_ttl_sec{ 600 };
+
+        /**
+         * Longest requestState sent or accepted, in bytes. 0 means none at
+         * all, not unlimited. Without MCP_SSL the state holds the request's
+         * parameters, so this bounds those too.
+         */
+        size_t max_request_state_bytes{ 64 * 1024 };
+
         #ifdef MCP_SSL        
         /**
          * @brief SSL configuration settings.
@@ -925,6 +963,21 @@ public:
         const std::string& mime_type,
         const std::string& description,
         resource_template_handler handler);
+
+    /**
+     * @brief Register a resource template whose handler sees the request
+     *
+     * Same as the overload above, with the request context in place of the
+     * session id. A generic lambda, or a std::bind expression that ignores
+     * the third argument, matches both overloads and is ambiguous; use a
+     * lambda that spells the parameter types.
+     */
+    void register_resource_template(
+        const std::string& uri_template,
+        const std::string& name,
+        const std::string& mime_type,
+        const std::string& description,
+        context_resource_template_handler handler);
 
     /**
      * @brief Register a tool
@@ -1176,7 +1229,7 @@ private:
         std::string name;
         std::string mime_type;
         std::string description;
-        resource_template_handler handler;
+        context_resource_template_handler handler;
     };
 
     // The whole registration state in one immutable value: everything the
@@ -1404,6 +1457,17 @@ private:
     // A member only so tests can shorten it.
     std::atomic<int> listen_keepalive_ms_{MCP_SSE_KEEPALIVE_MS};
 
+    // requestState protection; set in the constructor, read-only afterwards.
+    std::shared_ptr<mcp::request_state_codec> request_state_codec_;
+    unsigned int request_state_ttl_sec_ = 600;
+    size_t max_request_state_bytes_ = 64 * 1024;
+    // The clock expiry is measured by; wall clock, so that servers sharing a
+    // key agree. A test replaces it before the first request.
+    std::function<std::chrono::system_clock::time_point()> state_clock_ = [] {
+        return std::chrono::system_clock::now();
+    };
+    std::int64_t state_now() const;
+
     // The capabilities a modern client is told: the configured ones plus
     // the listChanged and subscribe flags for what the server serves.
     static json modern_capabilities(const registry& reg);
@@ -1467,7 +1531,8 @@ private:
                                 const std::string& remote_addr,
                                 const json& body,
                                 httplib::Response& res,
-                                const std::string& principal = {});
+                                const std::string& principal = {},
+                                const detail::state_caller& caller = {});
 
     // Returns a (status, message) pair if the request must be rejected, or
     // empty string in .second if the header is acceptable. Missing header is
@@ -1516,6 +1581,9 @@ private:
                                     const std::string& session_id) const;
     void reject_authorization(httplib::Response& res,
                               const auth_result& result) const;
+
+    // Who a state is bound to for a request with this authorization.
+    detail::state_caller caller_of(const authorization& auth) const;
 
     // The legacy session-based half of handle_mcp_post, after the shared
     // checks (auth, Content-Type, Accept, parsing) ran there.
@@ -1588,7 +1656,8 @@ private:
                          const std::string& session_id,
                          const std::string& remote_addr = "",
                          const std::string& principal = "",
-                         bool* reply_suppressed = nullptr);
+                         bool* reply_suppressed = nullptr,
+                         const detail::state_caller& caller = {});
 
     // Serve a request carrying the modern per-request _meta, statelessly:
     // no initialize gate, no session lookup and no session state. The
@@ -1600,13 +1669,31 @@ private:
                               const std::string& session_id,
                               const std::string& remote_addr,
                               const std::string& principal = "",
-                              bool* reply_suppressed = nullptr);
+                              bool* reply_suppressed = nullptr,
+                              const detail::state_caller& caller = {});
 
     // The finisher every modern result passes through: adds the resultType
     // default, merges the server info into _meta without clobbering anything
     // a handler put there, and adds the cache hints on the cacheable
-    // methods. Legacy results never come through here.
-    json finish_modern_result(const std::string& method, json result) const;
+    // methods: none on input_required, and on a retried request, whose result
+    // depends on the client's answers, only ones that forbid caching it.
+    // Legacy results never come through here.
+    json finish_modern_result(const std::string& method, json result,
+                              bool retry = false) const;
+
+    // Before the handler of a request that may ask for input: checks what a
+    // retried request carries and fills the context with it. Throws
+    // mcp_exception(invalid_params).
+    void accept_retry(const json& params, request_context& ctx,
+                      const std::string& method,
+                      const detail::state_caller& caller) const;
+
+    // The input_required result for what a handler threw. Throws
+    // mcp_exception when it cannot or must not be sent.
+    json make_input_required_result(const input_required& asked,
+                                    const request& req,
+                                    const request_context& ctx,
+                                    const detail::state_caller& caller) const;
 
     // The disconnect twin of notifications/cancelled: marks a request
     // cancelled, but only while it is still in flight. A streamed reply
