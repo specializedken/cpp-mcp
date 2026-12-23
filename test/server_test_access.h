@@ -131,6 +131,15 @@ struct server_test_access {
     static size_t active_call_slots(server &srv) {
         return srv.concurrent_calls_.load();
     }
+    // Open subscriptions/listen streams.
+    static size_t subscription_count(server &srv) {
+        std::lock_guard<std::mutex> lock(srv.subscriptions_mutex_);
+        return srv.subscriptions_.size();
+    }
+    // Applies to streams opened after the call.
+    static void set_listen_keepalive_ms(server &srv, int ms) {
+        srv.listen_keepalive_ms_ = ms;
+    }
 };
 } // namespace mcp
 

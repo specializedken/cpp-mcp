@@ -29,6 +29,7 @@ set(TEST_SOURCES
     mcp_modern_core_test.cpp
     mcp_modern_http_test.cpp
     mcp_modern_stdio_test.cpp
+    mcp_listen_http_test.cpp
 )
 
 # Create test executable
