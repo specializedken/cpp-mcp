@@ -15,8 +15,10 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <string>
 
+#include "base64.hpp"
 #include "mcp_message.h"
 #include "mcp_resource.h"
 #include "mcp_server.h"
@@ -989,5 +991,91 @@ TEST_F(InputRequiredStdio, ToolRoundTripWithState) {
     const json done = read_frame();
     EXPECT_EQ(done.value("/result/content/0/text"_json_pointer, ""), "name=stdio")
         << done.dump();
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// The HMAC codec
+// ---------------------------------------------------------------------------
+
+#ifdef MCP_SSL
+namespace {
+
+std::string url64(const std::string& bytes) {
+    return base64::encode(bytes, base64::alphabet::url_filename_safe);
+}
+
+std::string from_hex(const std::string& hex) {
+    std::string out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    }
+    return out;
+}
+
+const std::string kKeyA(32, 'a');
+const std::string kKeyB(32, 'b');
+
+}  // namespace
+
+// RFC 4231, test cases 6 and 7: the ones whose key is long enough.
+TEST(HmacCodec, MatchesThePublishedVectors) {
+    hmac_request_state_codec codec(std::string(131, '\xaa'));
+    const std::pair<std::string, std::string> vectors[] = {
+        {"Test Using Larger Than Block-Size Key - Hash Key First",
+         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"},
+        {"This is a test using a larger than block-size key and a larger than "
+         "block-size data. The key needs to be hashed before being used by the "
+         "HMAC algorithm.",
+         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"},
+    };
+    for (const auto& [data, mac] : vectors) {
+        const std::string sealed = url64(data) + "." + url64(from_hex(mac));
+        EXPECT_EQ(codec.seal(data), sealed);
+        EXPECT_EQ(codec.open(sealed), data);
+    }
+}
+
+TEST(HmacCodec, RefusesShortKeys) {
+    EXPECT_THROW(hmac_request_state_codec(std::string(31, 'k')), std::invalid_argument);
+    EXPECT_THROW(hmac_request_state_codec(""), std::invalid_argument);
+    EXPECT_THROW(hmac_request_state_codec(kKeyA, {std::string(31, 'k')}),
+                 std::invalid_argument);
+    EXPECT_NO_THROW(hmac_request_state_codec(std::string(32, 'k')));
+}
+
+TEST(HmacCodec, RefusesAnyChange) {
+    hmac_request_state_codec codec(kKeyA);
+    const std::string sealed = codec.seal("payload-of-some-length");
+    ASSERT_TRUE(codec.open(sealed));
+    for (size_t i = 0; i < sealed.size(); ++i) {
+        std::string changed = sealed;
+        changed[i] = changed[i] == 'A' ? 'B' : 'A';
+        EXPECT_FALSE(codec.open(changed)) << i;
+        EXPECT_FALSE(codec.open(sealed.substr(0, i))) << i;
+    }
+    for (const std::string& bad : {sealed + "A", sealed + "=", "=" + sealed,
+                                   std::string("."), std::string("!!!.???")}) {
+        EXPECT_FALSE(codec.open(bad)) << bad;
+    }
+    EXPECT_FALSE(hmac_request_state_codec(kKeyB).open(sealed));
+}
+
+TEST(HmacCodec, PreviousKeysOpenButDoNotSeal) {
+    hmac_request_state_codec before(kKeyA);
+    hmac_request_state_codec after(kKeyB, {kKeyA});
+    EXPECT_EQ(after.open(before.seal("in flight")), "in flight");
+    EXPECT_FALSE(before.open(after.seal("new")));
+}
+
+TEST(HmacCodec, CarriesAStateThroughTheServer) {
+    server::configuration conf;
+    conf.request_state_codec = std::make_shared<hmac_request_state_codec>(kKeyA);
+    stateful_server s(conf);
+    const std::string state = s.first_state("tools/call", count_params());
+    ASSERT_FALSE(state.empty());
+    EXPECT_EQ(result_of(s.call("tools/call", with_state(count_params(), state)))["resultType"],
+              "input_required");
+    s.expect_refused("tools/call", with_state(count_params(), "x" + state));
 }
 #endif
