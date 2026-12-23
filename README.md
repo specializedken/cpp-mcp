@@ -230,7 +230,7 @@ mcp::server srv(conf);  // host and port are ignored in this mode
 srv.start_stdio();  // blocks until stdin closes or stop() is called
 ```
 
-`start_stdio()` reads newline-delimited JSON-RPC from stdin and writes replies to stdout. It returns when the input closes (EOF): every frame read so far is then processed and its reply written, so the half-close pattern (write, close stdin, read the answers) works. When `stop()` is called from another thread it returns promptly instead: queued-but-unstarted requests are dropped without answering, while running handlers finish and their replies still reach the wire. A `start_stdio(in_fd, out_fd)` overload runs the same transport over explicit descriptors; the caller keeps ownership of both. See `examples/stdio_server_example.cpp`.
+`start_stdio()` reads newline-delimited JSON-RPC from stdin and writes replies to stdout. It returns when the input closes (EOF): every frame read so far is then processed and its reply written, so the half-close pattern (write, close stdin, read the answers) works. When `stop()` is called from another thread it returns promptly instead: queued-but-unstarted requests are dropped without answering, while running handlers finish and their replies still reach the wire. If the client has stopped reading stdout, `stop()` gives up on it after one second without progress and drops what is unwritten, so the last line may be cut short. A `start_stdio(in_fd, out_fd)` overload runs the same transport over explicit descriptors; the caller keeps ownership of both. See `examples/stdio_server_example.cpp`.
 
 - **stdout is the protocol pipe.** Only MCP messages are ever written there. The logger writes to stderr; keep all logging there, because anything else on stdout corrupts the pipe and crashes the client.
 - **SIGPIPE is the host's responsibility.** Ignore it or handle `EPIPE`; the library never installs signal handlers. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
@@ -240,7 +240,7 @@ srv.start_stdio();  // blocks until stdin closes or stop() is called
 - **The stdio session has the fixed id `"stdio"`** (also its remote address in `get_sessions()`). It never expires with `session_timeout` and does not count against `max_sessions`, because it lives as long as the transport and cannot be replaced.
 - **One transport per server.** `start()` refuses while stdio runs and `start_stdio()` refuses while HTTP runs, while a shutdown is in progress, or after a completed stdio run.
 - **Server-to-client requests are not supported** on stdio (there is no way to await an answer over the same pipe) and are never written to a client that has not completed the legacy handshake; progress and log notifications work and reach the client before the tool result that sent them.
-- **Windows:** the read is blocking, so `stop()` takes effect when stdin closes.
+- **Windows:** the read is blocking, so `stop()` takes effect when stdin closes. The write is blocking too, so a client that stopped reading stdout can still block `stop()`.
 
 #### Modern (2026-07-28) clients over stdio
 
@@ -595,9 +595,8 @@ Closing stdin drops every subscription without a word.
 response to the listen request, `{"resultType": "complete", ...}`, then closes
 the stream over HTTP, or sends `notifications/cancelled` for the listen id over
 stdio. `stop()` discards notifications not yet written. Over HTTP a client that
-stopped reading delays it by a few write timeouts at most. **Over stdio a
-client that stopped reading stdout can block `stop()`**, on subscription
-messages as on replies: the write to the pipe has no timeout.
+stopped reading delays it by a few write timeouts at most, over stdio by about
+a second (not on Windows, where the write to the pipe has no timeout).
 
 ### Server-to-Client Notifications
 
