@@ -264,6 +264,7 @@ The secure defaults described below differ from earlier versions. If you upgrade
 - **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
 - **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
 - **Sessions are bound to the credentials that created them.** With an auth handler configured, a request that names a session must present matching credentials; requests with other credentials are answered exactly like requests for unknown sessions (404, or an accepted 202 for legacy pings). The simple boolean handler from `set_auth_handler()` binds the literal token string, so a refreshed token no longer authorizes the session it replaced; use `set_detailed_auth_handler()` and return `auth_result::allow(principal)` to bind sessions to a stable principal instead.
+- **A handler can no longer set `resultType: "input_required"` itself.** A 2026-07-28 request whose handler returns it is answered `-32603`; throw `mcp::input_required` instead (see [Asking the client for input](#asking-the-client-for-input-2026-07-28)).
 
 ### Registering Tools
 
@@ -597,6 +598,111 @@ the stream over HTTP, or sends `notifications/cancelled` for the listen id over
 stdio. `stop()` discards notifications not yet written. Over HTTP a client that
 stopped reading delays it by a few write timeouts at most, over stdio by about
 a second (not on Windows, where the write to the pipe has no timeout).
+
+### Asking the client for input (2026-07-28)
+
+2026-07-28 has no server-initiated requests. A handler that needs something
+from the client ends the request with `input_required`; the client gathers the
+answers and sends the request again, with a new id, the answers in
+`inputResponses` and the state echoed in `requestState`. Nothing is kept on the
+server in between. `tools/call`, `prompts/get` and `resources/read` can do this.
+
+A handler asks by throwing `mcp::input_required`, with the input requests
+(`elicitation/create`, `sampling/createMessage` or `roots/list`, under keys you
+choose) and, optionally, a state to get back:
+
+```cpp
+mcp::server::configuration conf;
+// With MCP_SSL. Without it, implement mcp::request_state_codec.
+conf.request_state_codec =
+    std::make_shared<mcp::hmac_request_state_codec>(load_key());  // >= 32 bytes
+mcp::server srv(conf);
+
+srv.register_tool(refund_tool,
+    [&ledger](const mcp::json& args, const mcp::request_context& ctx) -> mcp::json {
+        auto text = [](const std::string& message) {
+            return mcp::json::array({{{"type", "text"}, {"text", message}}});
+        };
+        const std::string order = args.at("order").get<std::string>();
+
+        const auto answer = ctx.input_responses.find("confirm");
+        if (ctx.request_state.is_null() || answer == ctx.input_responses.end()) {
+            mcp::json form = {
+                {"mode", "form"},
+                {"message", "Refund order " + order + "?"},
+                {"requestedSchema",
+                 {{"type", "object"},
+                  {"properties", {{"reason", {{"type", "string"}}}}}}}};
+            throw mcp::input_required(
+                {{"confirm", {{"method", "elicitation/create"}, {"params", form}}}},
+                {{"refund", ledger.new_id()}});
+        }
+        if (answer->value("action", "") != "accept") {
+            return text("Refund cancelled");
+        }
+        // The state opened, so this caller was asked about these arguments.
+        // It can still be sent again until it expires: claim the id once.
+        if (!ledger.claim(ctx.request_state.at("refund").get<std::string>())) {
+            return text("Already refunded");
+        }
+        ledger.refund(order);
+        return text("Refunded");
+    });
+```
+
+**What the answers prove.** Nothing. `ctx.input_responses` and `ctx.is_retry`
+are client input: any request can carry any answers. What a handler can rely on
+is `ctx.request_state`, which is null or the value an earlier attempt passed to
+`input_required`. If the handler needs to know what it asked, put that in the
+state. When an answer is missing, ask again.
+
+**What the server checks.** It sends a request only if the client declared the
+capability for it (`elicitation` with `form` or `url`, where an empty object
+means form; `sampling`, with `tools` or `context` when the request uses them;
+`roots`). Otherwise the request fails with `-32021` naming what is missing: HTTP
+400 on a JSON reply, while a streamed reply has already sent its 200 and
+carries the error in the stream. A malformed input request is `-32603` with a
+log line.
+
+**State.** The client holds it, so it is treated as attacker controlled:
+
+- Without `request_state_codec` no state is sent (`-32603`) or accepted.
+  Input requests without a state need no codec.
+- The library seals, with the application's value, the caller, an expiry
+  (`request_state_ttl_sec`, default 600; 0 means already expired), the method
+  and the parameters without `_meta`, `inputResponses` and `requestState`.
+  Anything that does not match gives `-32602` "Invalid or expired
+  requestState", and the handler does not run.
+- The caller is the principal reported by the detailed auth handler. A token
+  without a principal is bound by its SHA-256, so a refreshed token invalidates
+  the states sent to the old one: use `set_detailed_auth_handler` and report a
+  principal. Without `MCP_SSL` there is no SHA-256, and such a caller gets and
+  gives no state at all. With no authentication, and on stdio, states are bound
+  to no one.
+- `max_request_state_bytes` (default 64 KiB) limits the state both ways; 0
+  means none, not unlimited. With `MCP_SSL` the parameters are bound by their
+  digest. Without it the state carries them whole, so large arguments do not
+  fit, and the two kinds of build do not accept each other's states.
+- `hmac_request_state_codec` authenticates but does not hide: the client can
+  read the value and the principal. Its second argument takes older keys, for
+  rotation. Use one key per service; services sharing a key can accept each
+  other's states.
+- **A state is not single use.** It can be replayed, on the same request by the
+  same caller, until it expires. An action that must happen once has to be
+  recorded by the server, as `ledger.claim` does above.
+
+**Resources.** To read the answers, register the template with a handler taking
+a `request_context`, or override `resource::read_for_request`. Because
+`register_resource_template` now has two overloads, a generic lambda or a
+`std::bind` expression passed to it is ambiguous: spell the parameter types.
+
+**Older clients.** A legacy request cannot be asked: a tool returns an
+`isError` result and the other methods a `-32603` error, both saying that the
+client's protocol version does not support input requests.
+
+A `resources/read` completed on a retry carries `ttlMs: 0` and
+`cacheScope: "private"` whatever is configured, because its result depends on
+answers that are not part of a cache key.
 
 ### Server-to-Client Notifications
 
