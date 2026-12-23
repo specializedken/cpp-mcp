@@ -7,6 +7,10 @@
 
 #include "mcp_server.h"
 
+#ifdef MCP_SSL
+#include <openssl/evp.h>
+#endif
+
 namespace mcp {
 namespace detail {
 
@@ -170,6 +174,179 @@ json checked_input_requests(const json& requests, const json& capabilities) {
                             missing_required_client_capability_data(missing));
     }
     return requests;
+}
+
+#ifdef MCP_SSL
+std::string sha256_hex(const std::string& data) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    if (EVP_Digest(data.data(), data.size(), digest, &size, EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("SHA-256 failed");
+    }
+    static const char* const digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2);
+    for (unsigned int i = 0; i < size; ++i) {
+        out += digits[digest[i] >> 4];
+        out += digits[digest[i] & 0x0f];
+    }
+    return out;
+}
+#endif
+
+namespace {
+
+constexpr int kStateVersion = 1;
+
+const char* kind_name(state_caller::kind kind) {
+    switch (kind) {
+    case state_caller::kind::none:
+        return "none";
+    case state_caller::kind::principal:
+        return "principal";
+    case state_caller::kind::token:
+        return "token";
+    case state_caller::kind::unbindable:
+        break;
+    }
+    return "unbindable";
+}
+
+// params without what a retry adds, keys sorted at every depth. json keeps
+// the client's order; nlohmann::json sorts.
+std::string canonical_params(const json& params) {
+    json salient = params.is_object() ? params : json::object();
+    salient.erase("_meta");
+    salient.erase("inputResponses");
+    salient.erase("requestState");
+    return nlohmann::json(salient).dump();
+}
+
+// How the params are bound: their digest, or without OpenSSL themselves.
+#ifdef MCP_SSL
+constexpr const char* kParamsBinding = "sha256";
+std::string bound_params(const json& params) { return sha256_hex(canonical_params(params)); }
+#else
+constexpr const char* kParamsBinding = "params";
+std::string bound_params(const json& params) { return canonical_params(params); }
+#endif
+
+[[noreturn]] void cannot_seal(const std::string& why) {
+    throw mcp_exception(error_code::internal_error,
+                        "input_required carries a state " + why);
+}
+
+// One message for every cause, so a client learns nothing from the refusal.
+[[noreturn]] void refuse_state(const char* cause) {
+    LOG_WARNING("Refused requestState: ", cause);
+    throw mcp_exception(error_code::invalid_params, kInvalidStateMessage);
+}
+
+const char* const kUnbindable =
+    "the caller has a token and no principal, which needs a build with MCP_SSL";
+
+}  // namespace
+
+std::string seal_state(request_state_codec* codec, const state_binding& binding,
+                       const json& value, unsigned int ttl_sec,
+                       std::size_t max_bytes, std::size_t max_depth) {
+    if (codec == nullptr) {
+        cannot_seal("but configuration::request_state_codec is not set");
+    }
+    if (max_bytes == 0) {
+        cannot_seal("but configuration::max_request_state_bytes is 0");
+    }
+    if (binding.caller.type == state_caller::kind::unbindable) {
+        cannot_seal(std::string("but ") + kUnbindable);
+    }
+
+    std::string sealed;
+    try {
+        if (max_depth > 0 && json_nesting_exceeds(value.dump(), max_depth)) {
+            cannot_seal("nested deeper than configuration::max_json_depth");
+        }
+        const json payload = {{"v", kStateVersion},
+                              {"k", kind_name(binding.caller.type)},
+                              {"sub", binding.caller.value},
+                              {"exp", binding.now + static_cast<std::int64_t>(ttl_sec)},
+                              {"m", binding.method},
+                              {"b", kParamsBinding},
+                              {"p", bound_params(binding.params)},
+                              {"s", value}};
+        sealed = codec->seal(payload.dump());
+        // Anything but UTF-8 would be altered on its way out.
+        static_cast<void>(json(sealed).dump());
+    } catch (const mcp_exception&) {
+        throw;
+    } catch (const std::exception& e) {
+        cannot_seal(std::string("that could not be sealed: ") + e.what());
+    }
+    if (sealed.empty()) {
+        cannot_seal("and the codec returned nothing");
+    }
+    if (sealed.size() > max_bytes) {
+        cannot_seal("of " + std::to_string(sealed.size()) +
+                    " bytes, over configuration::max_request_state_bytes");
+    }
+    return sealed;
+}
+
+json open_state(request_state_codec* codec, const state_binding& binding,
+                const json& sealed, std::size_t max_bytes, std::size_t max_depth) {
+    if (!sealed.is_string()) {
+        refuse_state("not a string");
+    }
+    if (codec == nullptr) {
+        refuse_state("configuration::request_state_codec is not set");
+    }
+    const std::string& text = sealed.get_ref<const std::string&>();
+    if (text.size() > max_bytes) {
+        refuse_state("over configuration::max_request_state_bytes");
+    }
+    if (binding.caller.type == state_caller::kind::unbindable) {
+        refuse_state(kUnbindable);
+    }
+
+    std::optional<std::string> payload;
+    try {
+        payload = codec->open(text);
+    } catch (const std::exception&) {
+        refuse_state("the codec threw");
+    }
+    if (!payload) {
+        refuse_state("the codec did not open it");
+    }
+    // The application's value sits one level down.
+    if (max_depth > 0 && json_nesting_exceeds(*payload, max_depth + 1)) {
+        refuse_state("nested too deeply");
+    }
+    const json envelope = json::parse(*payload, nullptr, false);
+    const auto holds = [&envelope](const char* name, const json& expected) {
+        return envelope.contains(name) && envelope[name] == expected;
+    };
+    if (!envelope.is_object() || !holds("v", kStateVersion) || !envelope.contains("s") ||
+        !envelope.contains("exp") || !envelope["exp"].is_number_integer()) {
+        refuse_state("not a state of this format");
+    }
+    if (binding.now >= envelope["exp"].get<std::int64_t>()) {
+        refuse_state("expired");
+    }
+    if (!holds("k", kind_name(binding.caller.type)) || !holds("sub", binding.caller.value)) {
+        refuse_state("bound to another caller");
+    }
+    if (!holds("m", binding.method)) {
+        refuse_state("bound to another method");
+    }
+    std::string params;
+    try {
+        params = bound_params(binding.params);
+    } catch (const std::exception&) {
+        refuse_state("the parameters could not be bound");
+    }
+    if (!holds("b", kParamsBinding) || !holds("p", params)) {
+        refuse_state("bound to other parameters");
+    }
+    return envelope["s"];
 }
 
 }  // namespace detail

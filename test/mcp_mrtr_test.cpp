@@ -11,8 +11,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "mcp_message.h"
@@ -20,6 +22,8 @@
 #include "mcp_server.h"
 #include "mcp_tool.h"
 #include "server_test_access.h"
+#include "stdio_test_fixture.h"
+#include "httplib.h"
 
 using namespace mcp;
 using json = nlohmann::ordered_json;
@@ -504,3 +508,486 @@ TEST(InputRequired, LegacyRequestGetsAFixedError) {
     }
     srv->stop();
 }
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Not a MAC: enough to notice a change, and it needs no OpenSSL. The payload
+// stays readable, so a test can look at what the library put in it.
+class test_codec : public request_state_codec {
+public:
+    std::string seal(const std::string& payload) override {
+        return tag(payload) + "." + payload;
+    }
+    std::optional<std::string> open(const std::string& sealed) override {
+        const auto dot = sealed.find('.');
+        if (dot == std::string::npos) return std::nullopt;
+        std::string payload = sealed.substr(dot + 1);
+        if (sealed.substr(0, dot) != tag(payload)) return std::nullopt;
+        return payload;
+    }
+
+private:
+    static std::string tag(const std::string& payload) {
+        return std::to_string(std::hash<std::string>{}("test key" + payload));
+    }
+};
+
+server::configuration stateful_conf() {
+    server::configuration conf;
+    conf.request_state_codec = std::make_shared<test_codec>();
+    return conf;
+}
+
+const char* const kBadState = "Invalid or expired requestState";
+
+// A tool "count" that takes three rounds, carrying what it has done in the
+// state, and a prompt, resource and template that each take two.
+void register_counters(server& srv, std::atomic<int>& runs) {
+    auto step = [&runs](const request_context& ctx) -> int {
+        ++runs;
+        return ctx.request_state.is_null() ? 0 : ctx.request_state["step"].get<int>();
+    };
+    srv.register_tool(
+        tool_builder("count").with_description("count").build(),
+        [step](const json&, const request_context& ctx) -> json {
+            const int done = step(ctx);
+            if (done < 2) throw input_required(json::object(), {{"step", done + 1}});
+            return text_content("counted");
+        });
+    srv.register_tool(tool_builder("other").with_description("other").build(),
+                      [step](const json&, const request_context& ctx) -> json {
+                          step(ctx);
+                          return text_content("other ran");
+                      });
+    prompt count;
+    count.name = "count";
+    count.description = "count";
+    srv.register_prompt(count, [step](const json&, const request_context& ctx) -> json {
+        if (step(ctx) < 1) throw input_required(nullptr, {{"step", 1}});
+        return {{"messages", json::array()}};
+    });
+    srv.register_resource_template(
+        "test://count/{id}", "count", "text/plain", "count",
+        [step](const std::string& uri, const std::map<std::string, std::string>&,
+               const request_context& ctx) -> json {
+            if (step(ctx) < 1) throw input_required(nullptr, {{"step", 1}});
+            return {{"uri", uri}, {"text", "counted"}};
+        });
+}
+
+json count_params() { return {{"name", "count"}, {"arguments", {{"a", 1}, {"b", {{"c", 2}, {"d", 3}}}}}}; }
+
+json with_state(json params, const json& state) {
+    params["requestState"] = state;
+    return params;
+}
+
+struct stateful_server {
+    std::atomic<int> runs{0};
+    std::unique_ptr<server> srv;
+    explicit stateful_server(server::configuration conf = stateful_conf())
+        : srv(make_server(conf)) {
+        register_counters(*srv, runs);
+    }
+    json call(const std::string& method, const json& params) {
+        return send(*srv, modern_frame(method, params));
+    }
+    // The state of a first attempt.
+    std::string first_state(const std::string& method, const json& params) {
+        return result_of(call(method, params)).value("requestState", "");
+    }
+    // A refusal: the one error, and the handler left alone.
+    void expect_refused(const std::string& method, const json& params) {
+        const int before = runs.load();
+        const json reply = call(method, params);
+        EXPECT_EQ(error_of(reply), -32602);
+        EXPECT_EQ(reply.value("/error/message"_json_pointer, ""), kBadState);
+        EXPECT_FALSE(reply.contains("/error/data"_json_pointer));
+        EXPECT_EQ(runs.load(), before);
+    }
+};
+
+}  // namespace
+
+TEST(RequestState, SeveralRoundsCarryTheState) {
+    stateful_server s;
+    json params = count_params();
+    std::string previous;
+    for (int round = 0; round < 2; ++round) {
+        const json asked = result_of(s.call("tools/call", params));
+        EXPECT_EQ(asked["resultType"], "input_required");
+        EXPECT_FALSE(asked.contains("inputRequests"));
+        const std::string state = asked["requestState"].get<std::string>();
+        EXPECT_NE(state, previous);
+        previous = state;
+        params["requestState"] = state;
+    }
+    EXPECT_EQ(result_of(s.call("tools/call", params))["content"][0]["text"], "counted");
+}
+
+TEST(RequestState, PromptResourceAndTemplateRoundTrips) {
+    stateful_server s;
+    s.srv->register_resource(
+        "test://plain", std::make_shared<text_resource>("test://plain", "p", "text/plain"));
+    for (const auto& c : {method_case{"prompts/get", {{"name", "count"}}},
+                          method_case{"resources/read", {{"uri", "test://count/1"}}}}) {
+        SCOPED_TRACE(c.method);
+        const std::string state = s.first_state(c.method, c.params);
+        ASSERT_FALSE(state.empty());
+        EXPECT_EQ(result_of(s.call(c.method, with_state(c.params, state)))["resultType"],
+                  "complete");
+    }
+}
+
+TEST(RequestState, TamperedTruncatedOrForeignStateIsRefused) {
+    stateful_server s;
+    const std::string state = s.first_state("tools/call", count_params());
+    ASSERT_FALSE(state.empty());
+
+    std::string tampered = state;
+    tampered.replace(tampered.find("\"step\":1"), 8, "\"step\":2");
+    for (const json& bad : {json(tampered), json(state.substr(0, state.size() - 1)),
+                            json(state.substr(1)), json(""), json("abc"), json(7),
+                            json(std::string(70000, 'a'))}) {
+        s.expect_refused("tools/call", with_state(count_params(), bad));
+    }
+}
+
+TEST(RequestState, BoundToTheMethodAndParameters) {
+    stateful_server s;
+    const json params = count_params();
+    const std::string state = s.first_state("tools/call", params);
+
+    json other_tool = params;
+    other_tool["name"] = "other";
+    s.expect_refused("tools/call", with_state(other_tool, state));
+    // prompts/get takes the same params.
+    s.expect_refused("prompts/get", with_state(params, state));
+
+    json changed = params;
+    changed["arguments"]["b"]["c"] = 4;
+    s.expect_refused("tools/call", with_state(changed, state));
+    changed = params;
+    changed["arguments"]["a"] = 1.0;
+    s.expect_refused("tools/call", with_state(changed, state));
+    changed = params;
+    changed.erase("arguments");
+    s.expect_refused("tools/call", with_state(changed, state));
+    changed = params;
+    changed["extra"] = true;
+    s.expect_refused("tools/call", with_state(changed, state));
+
+    // Key order does not matter, and neither do _meta or the answers.
+    json reordered = {{"arguments", {{"b", {{"d", 3}, {"c", 2}}}, {"a", 1}}}, {"name", "count"}};
+    reordered["requestState"] = state;
+    reordered["inputResponses"] = {{"k", json::object()}};
+    const json again = result_of(send(
+        *s.srv, modern_frame("tools/call", reordered, json::object(), 9)));
+    EXPECT_EQ(again["resultType"], "input_required");
+}
+
+TEST(RequestState, Expires) {
+    stateful_server s;
+    auto now = std::make_shared<std::chrono::system_clock::time_point>(
+        std::chrono::seconds(1000000));
+    server_test_access::set_state_clock(*s.srv, [now] { return *now; });
+    const json params = with_state(count_params(), s.first_state("tools/call", count_params()));
+
+    *now += std::chrono::seconds(599);
+    EXPECT_EQ(result_of(s.call("tools/call", params))["resultType"], "input_required");
+    *now += std::chrono::seconds(1);
+    s.expect_refused("tools/call", params);
+}
+
+TEST(RequestState, ZeroTtlIsAlreadyExpired) {
+    auto conf = stateful_conf();
+    conf.request_state_ttl_sec = 0;
+    stateful_server s(conf);
+    const std::string state = s.first_state("tools/call", count_params());
+    ASSERT_FALSE(state.empty());
+    s.expect_refused("tools/call", with_state(count_params(), state));
+}
+
+TEST(RequestState, LengthBoundHoldsBothWays) {
+    auto conf = stateful_conf();
+    stateful_server big(conf);
+    const std::string state = big.first_state("tools/call", count_params());
+
+    conf.max_request_state_bytes = state.size() - 1;
+    stateful_server small(conf);
+    EXPECT_EQ(error_of(small.call("tools/call", count_params())), -32603);
+    small.expect_refused("tools/call", with_state(count_params(), state));
+
+    conf.max_request_state_bytes = 0;
+    stateful_server none(conf);
+    EXPECT_EQ(error_of(none.call("tools/call", count_params())), -32603);
+    none.expect_refused("tools/call", with_state(count_params(), ""));
+}
+
+TEST(RequestState, DeeperThanTheNestingLimitIsNotSent) {
+    auto conf = stateful_conf();
+    conf.max_json_depth = 8;
+    asking_server ask(conf);
+    ask.state = json::parse(nested_array(8));
+    EXPECT_EQ(result_of(ask.call(json::object()))["resultType"], "input_required");
+    ask.state = json::parse(nested_array(9));
+    EXPECT_EQ(error_of(ask.call(json::object())), -32603);
+}
+
+TEST(RequestState, FailingCodec) {
+    class throwing_codec : public request_state_codec {
+        std::string seal(const std::string&) override { throw std::runtime_error("no"); }
+        std::optional<std::string> open(const std::string&) override {
+            throw std::runtime_error("no");
+        }
+    };
+    class binary_codec : public test_codec {
+        std::string seal(const std::string&) override { return "\xff\xfe"; }
+    };
+    server::configuration conf;
+    conf.request_state_codec = std::make_shared<throwing_codec>();
+    stateful_server s(conf);
+    EXPECT_EQ(error_of(s.call("tools/call", count_params())), -32603);
+    s.expect_refused("tools/call", with_state(count_params(), "x"));
+
+    conf.request_state_codec = std::make_shared<binary_codec>();
+    stateful_server binary(conf);
+    EXPECT_EQ(error_of(binary.call("tools/call", count_params())), -32603);
+}
+
+TEST(RequestState, ParametersAreDigestedWhereOpenSslAllows) {
+    stateful_server s;
+    json params = count_params();
+    params["arguments"]["blob"] = std::string(70000, 'x');
+#ifdef MCP_SSL
+    const std::string state = s.first_state("tools/call", params);
+    ASSERT_FALSE(state.empty());
+    EXPECT_LT(state.size(), 512u);
+    EXPECT_NE(state.find("\"b\":\"sha256\""), std::string::npos) << state;
+#else
+    // Without a digest the parameters are in the state, which has a bound.
+    EXPECT_EQ(error_of(s.call("tools/call", params)), -32603);
+    EXPECT_NE(s.first_state("tools/call", count_params()).find("\"b\":\"params\""),
+              std::string::npos);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Transports and callers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A server on 127.0.0.1 with the counters and greeters' tools.
+struct http_server {
+    std::atomic<int> runs{0};
+    int port = next_port();
+    std::unique_ptr<server> srv;
+
+    explicit http_server(server::configuration conf = stateful_conf(),
+                         const std::function<void(server&)>& setup = nullptr) {
+        conf.host = "127.0.0.1";
+        conf.port = port;
+        srv = make_server(conf);
+        register_counters(*srv, runs);
+        if (setup) setup(*srv);
+        EXPECT_TRUE(srv->start(false));
+    }
+    ~http_server() { srv->stop(); }
+
+    httplib::Result post(const json& frame, const std::string& token = "") {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_connection_timeout(2);
+        cli.set_read_timeout(5);
+        const std::string method = frame["method"].get<std::string>();
+        httplib::Headers headers = {
+            {"Accept", "application/json, text/event-stream"},
+            {"MCP-Protocol-Version", "2026-07-28"},
+            {"Mcp-Method", method}};
+        const char* field = method == "resources/read" ? "uri" : "name";
+        if (frame["params"].contains(field)) {
+            headers.emplace("Mcp-Name", frame["params"][field].get<std::string>());
+        }
+        if (!token.empty()) headers.emplace("Authorization", "Bearer " + token);
+        return cli.Post("/mcp", headers, frame.dump(), "application/json");
+    }
+
+    // The JSON body of an inline reply.
+    json call(const json& params, const std::string& token = "",
+              const json& caps = all_caps(), int* status = nullptr) {
+        const auto res = post(modern_frame("tools/call", params, caps), token);
+        if (!res) {
+            ADD_FAILURE() << "no reply";
+            return json::object();
+        }
+        if (status) *status = res->status;
+        return json::parse(res->body, nullptr, false);
+    }
+
+    // A state from one caller, offered by another.
+    bool accepts(const std::string& from, const std::string& to) {
+        const json first = call(count_params(), from);
+        const std::string state = first.value("/result/requestState"_json_pointer, "");
+        EXPECT_FALSE(state.empty()) << first.dump();
+        const json second = call(with_state(count_params(), state), to);
+        if (second.contains("result")) return true;
+        EXPECT_EQ(second.value("/error/message"_json_pointer, ""), kBadState) << second.dump();
+        return false;
+    }
+};
+
+void simple_auth(server& srv) {
+    srv.set_auth_handler(
+        [](const std::string& token, const std::string&) { return !token.empty(); });
+}
+
+// "alice-1" and "alice-2" are one principal, as after a token refresh;
+// "bare-" tokens are authorized without one.
+void detailed_auth(server& srv) {
+    srv.set_detailed_auth_handler([](const std::string& token, const std::string&) {
+        const std::string principal =
+            token.rfind("bare-", 0) == 0 ? "" : token.substr(0, token.find('-'));
+        return auth_result::allow(principal);
+    });
+}
+
+}  // namespace
+
+TEST(RequestStateCallers, PrincipalSurvivesATokenRefresh) {
+    http_server h(stateful_conf(), detailed_auth);
+    EXPECT_TRUE(h.accepts("alice-1", "alice-1"));
+    EXPECT_TRUE(h.accepts("alice-1", "alice-2"));
+    EXPECT_FALSE(h.accepts("alice-1", "bob-1"));
+}
+
+TEST(RequestStateCallers, TokensWithoutPrincipalStayApart) {
+    for (const auto& auth : {simple_auth, detailed_auth}) {
+        http_server h(stateful_conf(), auth);
+#ifdef MCP_SSL
+        EXPECT_TRUE(h.accepts("bare-one", "bare-one"));
+        EXPECT_FALSE(h.accepts("bare-one", "bare-two"));
+        // The state names the token by digest only.
+        const json first = h.call(count_params(), "bare-secret");
+        const std::string state = first.value("/result/requestState"_json_pointer, "");
+        EXPECT_NE(state.find("\"k\":\"token\""), std::string::npos) << state;
+        EXPECT_EQ(state.find("bare-secret"), std::string::npos);
+#else
+        // No digest, so no state either way for such a caller.
+        EXPECT_EQ(error_of(h.call(count_params(), "bare-one")), -32603);
+        const json reply = h.call(with_state(count_params(), "anything"), "bare-one");
+        EXPECT_EQ(error_of(reply), -32602);
+        EXPECT_EQ(reply["error"]["message"], kBadState);
+        EXPECT_EQ(h.runs.load(), 1);  // the first attempt only
+#endif
+    }
+}
+
+TEST(RequestStateCallers, AnonymousAndAuthenticatedDoNotMix) {
+    http_server open_server;
+    http_server authed(stateful_conf(), detailed_auth);
+    // Both use the same key, so only the binding can tell them apart.
+    const std::string anonymous = open_server.call(count_params())
+                                      .value("/result/requestState"_json_pointer, "");
+    const std::string named = authed.call(count_params(), "alice-1")
+                                  .value("/result/requestState"_json_pointer, "");
+    ASSERT_FALSE(anonymous.empty());
+    ASSERT_FALSE(named.empty());
+    EXPECT_EQ(error_of(authed.call(with_state(count_params(), anonymous), "alice-1")), -32602);
+    EXPECT_EQ(error_of(open_server.call(with_state(count_params(), named))), -32602);
+}
+
+TEST(RequestStateCallers, APrincipalThatLooksLikeADigestDoesNotMatchAToken) {
+    stateful_server s;
+    detail::state_caller as_principal{detail::state_caller::kind::principal, "abc123"};
+    detail::state_caller as_token{detail::state_caller::kind::token, "abc123"};
+    const json first = server_test_access::process_as(
+        *s.srv, request::from_json(modern_frame("tools/call", count_params())), as_principal);
+    const json params =
+        with_state(count_params(), result_of(first).value("requestState", ""));
+    const json reply = server_test_access::process_as(
+        *s.srv, request::from_json(modern_frame("tools/call", params)), as_token);
+    EXPECT_EQ(error_of(reply), -32602);
+}
+
+TEST(InputRequiredHttp, ToolRoundTripInlineAndCapabilityStatus) {
+    std::atomic<int> runs{0};
+    http_server h(stateful_conf(), [&](server& srv) { register_greeters(srv, runs); });
+    json params = {{"name", "greet"}, {"arguments", json::object()}};
+    int status = 0;
+    const json asked = h.call(params, "", all_caps(), &status);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(asked["result"]["resultType"], "input_required");
+    params["inputResponses"] = {{"name", accept("http")}};
+    EXPECT_EQ(h.call(params)["result"]["content"][0]["text"], "hello http");
+
+    params.erase("inputResponses");
+    const json refused = h.call(params, "", json::object(), &status);
+    EXPECT_EQ(status, 400);
+    EXPECT_EQ(error_of(refused), -32021);
+}
+
+TEST(InputRequiredHttp, ToolRoundTripStreamed) {
+    std::atomic<int> runs{0};
+    http_server h(stateful_conf(), [&](server& srv) { register_greeters(srv, runs); });
+    auto streamed = [&](const json& params, const json& caps) -> json {
+        json frame = modern_frame("tools/call", params, caps);
+        frame["params"]["_meta"]["progressToken"] = "p";
+        const auto res = h.post(frame);
+        if (!res) return json::object();
+        EXPECT_EQ(res->status, 200);
+        EXPECT_EQ(res->get_header_value("Content-Type"), "text/event-stream");
+        const auto start = res->body.find("data: ");
+        if (start == std::string::npos) return json::object();
+        const auto end = res->body.find("\r\n", start);
+        return json::parse(res->body.substr(start + 6, end - start - 6), nullptr, false);
+    };
+
+    json params = {{"name", "greet"}, {"arguments", json::object()}};
+    EXPECT_EQ(streamed(params, all_caps())["result"]["resultType"], "input_required");
+    params["inputResponses"] = {{"name", accept("sse")}};
+    EXPECT_EQ(streamed(params, all_caps())["result"]["content"][0]["text"], "hello sse");
+    // The status is out before the handler runs, so the error rides the stream.
+    params.erase("inputResponses");
+    EXPECT_EQ(error_of(streamed(params, json::object())), -32021);
+    // A state crosses the streamed path too, bound to the same parameters.
+    const std::string state =
+        streamed(count_params(), all_caps()).value("/result/requestState"_json_pointer, "");
+    ASSERT_FALSE(state.empty());
+    EXPECT_EQ(streamed(with_state(count_params(), state), all_caps())["result"]["resultType"],
+              "input_required");
+}
+
+#ifndef _WIN32
+class InputRequiredStdio : public StdioTest {};
+
+TEST_F(InputRequiredStdio, ToolRoundTripWithState) {
+    server::configuration conf = stateful_conf();
+    srv_ = ::make_server(conf);
+    srv_->register_tool(
+        tool_builder("greet").with_description("greet").build(),
+        [](const json&, const request_context& ctx) -> json {
+            if (ctx.request_state.is_null()) {
+                throw input_required({{"name", form_request()}}, {{"asked", "name"}});
+            }
+            return text_content(ctx.request_state["asked"].get<std::string>() + "=" +
+                                ctx.input_responses["name"]["content"].value("name", ""));
+        });
+    run_stdio();
+
+    json params = {{"name", "greet"}, {"arguments", json::object()}};
+    write_frame(modern_frame("tools/call", params, all_caps(), 1));
+    const json asked = read_frame();
+    ASSERT_EQ(asked.value("/result/resultType"_json_pointer, ""), "input_required")
+        << asked.dump();
+    params["inputResponses"] = {{"name", accept("stdio")}};
+    params["requestState"] = asked["result"]["requestState"];
+    write_frame(modern_frame("tools/call", params, all_caps(), 2));
+    const json done = read_frame();
+    EXPECT_EQ(done.value("/result/content/0/text"_json_pointer, ""), "name=stdio")
+        << done.dump();
+}
+#endif

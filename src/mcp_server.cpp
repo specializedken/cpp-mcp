@@ -1133,6 +1133,9 @@ server::server(const server::configuration& conf)
     max_subscriptions_per_principal_ = conf.max_subscriptions_per_principal;
     max_subscription_queue_ = conf.max_subscription_queue;
     max_resource_subscriptions_ = conf.max_resource_subscriptions;
+    request_state_codec_ = conf.request_state_codec;
+    request_state_ttl_sec_ = conf.request_state_ttl_sec;
+    max_request_state_bytes_ = conf.max_request_state_bytes;
 
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -1239,6 +1242,21 @@ bool server::start(bool blocking) {
     }
     
     LOG_INFO("Starting MCP server on ", host_, ":", port_);
+
+    if (request_state_codec_ && request_state_ttl_sec_ == 0) {
+        LOG_WARNING("request_state_ttl_sec is 0: every requestState has expired "
+                    "by the time it comes back");
+    }
+#ifndef MCP_SSL
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (request_state_codec_ && (auth_handler_ || detailed_auth_handler_)) {
+            LOG_WARNING("Built without MCP_SSL: no requestState is sent to or "
+                        "accepted from an authenticated caller unless the auth "
+                        "handler reports a principal");
+        }
+    }
+#endif
 
     // Origin/Host gate: runs for every request -- including OPTIONS and the
     // static files of set_mount_point -- before any route, so no handler can
@@ -2547,7 +2565,8 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     // For requests with ID, process it asynchronously in the thread pool and return the result via SSE
     try {
         const std::string remote_addr = req.remote_addr;
-        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher]() {
+        const detail::state_caller caller = caller_of(authorization);
+        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher, caller]() {
             server_thread_scope scope(this);
             // Shutdown drops work that has not started: its response can no
             // longer be delivered, and stop() would wait out its side effects.
@@ -2555,7 +2574,8 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
                 return;
             }
             // Process the request
-            json response_json = process_request(mcp_req, session_id, remote_addr);
+            json response_json = process_request(mcp_req, session_id, remote_addr, "",
+                                                 nullptr, caller);
 
             // Send response via SSE
             std::stringstream ss;
@@ -3253,7 +3273,8 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
     // text/event-stream (a server may not push a stream nobody asked for).
     // Every refusal happens before any byte of the stream starts.
     if (wants_streamed_reply(mcp_req, req.get_header_value("Accept"))) {
-        dispatch_streamed_call(mcp_req, session_id, req.remote_addr, body, res);
+        dispatch_streamed_call(mcp_req, session_id, req.remote_addr, body, res, "",
+                               caller_of(authorization));
         return;
     }
 
@@ -3272,7 +3293,8 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
         slot.emplace(concurrent_calls_);
     }
 
-    json result = process_request(mcp_req, session_id, req.remote_addr);
+    json result = process_request(mcp_req, session_id, req.remote_addr, "", nullptr,
+                                  caller_of(authorization));
     res.set_header("Content-Type", "application/json");
     res.set_content(wire(result), "application/json");
 }
@@ -3652,7 +3674,8 @@ void server::post_modern(const httplib::Request& req, httplib::Response& res,
             return;
         }
         dispatch_streamed_call(mcp_req, key, req.remote_addr, body, res,
-                               authorization.result.principal);
+                               authorization.result.principal,
+                               caller_of(authorization));
         return;
     }
 
@@ -3667,7 +3690,8 @@ void server::post_modern(const httplib::Request& req, httplib::Response& res,
     }
 
     json result = process_request(mcp_req, key, req.remote_addr,
-                                  authorization.result.principal);
+                                  authorization.result.principal, nullptr,
+                                  caller_of(authorization));
     res.status = modern_status_for(result);
     res.set_content(wire(result), "application/json");
 }
@@ -4170,7 +4194,8 @@ void server::dispatch_streamed_call(const request& mcp_req,
                                     const std::string& remote_addr,
                                     const json& body,
                                     httplib::Response& res,
-                                    const std::string& principal) {
+                                    const std::string& principal,
+                                    const detail::state_caller& caller) {
     // Cap first: a call over the cap is refused before any stream byte,
     // exactly like the inline path's 503. The worker takes the slot directly
     // and holds no guard on its stack: the pool task below owns the slot
@@ -4227,7 +4252,7 @@ void server::dispatch_streamed_call(const request& mcp_req,
 
     try {
         thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, principal,
-                              stream, token_key, id_key, slot_held] {
+                              stream, token_key, id_key, slot_held, caller] {
             // The worker admitted this call and handed the slot over: the
             // guard gives it back on every exit path below.
             std::optional<call_slot_guard> call_slot;
@@ -4251,7 +4276,8 @@ void server::dispatch_streamed_call(const request& mcp_req,
             // stream — even when the server stopped mid-call: the handler
             // saw is_cancelled(), and the finish below is a no-op on the
             // closed stream.
-            json result = process_request(mcp_req, session_id, remote_addr, principal);
+            json result = process_request(mcp_req, session_id, remote_addr, principal,
+                                          nullptr, caller);
 
             // The final response is the last event and ends the stream.
             // finish() pushes it past the queue bound in one locked step,
@@ -4496,7 +4522,8 @@ json server::process_request(const request& req,
                              const std::string& session_id,
                              const std::string& remote_addr,
                              const std::string& principal,
-                             bool* reply_suppressed) {
+                             bool* reply_suppressed,
+                             const detail::state_caller& caller) {
     // 2026-07-28 routing, ahead of everything else. The order matters:
     // initialize under the modern era is refused outright; an initialized
     // legacy session outranks modern _meta (its client established legacy
@@ -4547,7 +4574,7 @@ json server::process_request(const request& req,
                 } else {
                     return serve_modern_request(req, meta, session_id,
                                                 remote_addr, principal,
-                                                reply_suppressed);
+                                                reply_suppressed, caller);
                 }
             } else {
                 // The versioning page: a server that does not implement the
@@ -4798,7 +4825,8 @@ json server::serve_modern_request(const request& req, const json& meta,
                                   const std::string& session_id,
                                   const std::string& remote_addr,
                                   const std::string& principal,
-                                  bool* reply_suppressed) {
+                                  bool* reply_suppressed,
+                                  const detail::state_caller& caller) {
     {
         json meta_error = modern_meta_error(req, meta);
         if (!meta_error.is_null()) {
@@ -4912,7 +4940,7 @@ json server::serve_modern_request(const request& req, const json& meta,
             make_modern_context(req, meta, session_id, remote_addr, principal);
         const bool may_ask = detail::allows_input_required(req.method);
         if (may_ask) {
-            accept_retry(req.params, ctx);
+            accept_retry(req.params, ctx, req.method, caller);
         }
         // A handler never sees the raw requestState, only the verified value.
         std::optional<json> stripped;
@@ -4934,7 +4962,7 @@ json server::serve_modern_request(const request& req, const json& meta,
                     "mcp::input_required instead");
             }
         } catch (const input_required& asked) {
-            result = make_input_required_result(asked, req, ctx);
+            result = make_input_required_result(asked, req, ctx, caller);
         }
         LOG_INFO("Modern method call successful: ", log_safe(req.method));
         json reply = response::create_success(
@@ -4974,17 +5002,49 @@ json server::serve_modern_request(const request& req, const json& meta,
     }
 }
 
-void server::accept_retry(const json& params, request_context& ctx) const {
+detail::state_caller server::caller_of(const authorization& auth) const {
+    detail::state_caller caller;
+    // Only a state needs it, and without a codec there is none.
+    if (!request_state_codec_ || auth.binding_key.empty()) {
+        return caller;
+    }
+    if (!auth.result.principal.empty()) {
+        caller.type = detail::state_caller::kind::principal;
+        caller.value = auth.result.principal;
+        return caller;
+    }
+    // The binding key is then the raw token, which must go nowhere.
+#ifdef MCP_SSL
+    caller.type = detail::state_caller::kind::token;
+    caller.value = detail::sha256_hex(auth.binding_key);
+#else
+    caller.type = detail::state_caller::kind::unbindable;
+#endif
+    return caller;
+}
+
+std::int64_t server::state_now() const {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               state_clock_().time_since_epoch())
+        .count();
+}
+
+void server::accept_retry(const json& params, request_context& ctx,
+                          const std::string& method,
+                          const detail::state_caller& caller) const {
     detail::read_input_responses(params, ctx);
     if (params.is_object() && params.contains("requestState")) {
-        LOG_WARNING("Refused requestState: no codec for it");
-        throw mcp_exception(error_code::invalid_params, detail::kInvalidStateMessage);
+        const std::int64_t now = state_now();
+        ctx.request_state = detail::open_state(
+            request_state_codec_.get(), {caller, method, params, now},
+            params["requestState"], max_request_state_bytes_, max_json_depth_);
     }
 }
 
 json server::make_input_required_result(const input_required& asked,
                                         const request& req,
-                                        const request_context& ctx) const {
+                                        const request_context& ctx,
+                                        const detail::state_caller& caller) const {
     if (!detail::allows_input_required(req.method)) {
         throw mcp_exception(error_code::internal_error,
                             "input_required thrown for " + req.method +
@@ -4997,8 +5057,11 @@ json server::make_input_required_result(const input_required& asked,
         result["inputRequests"] = std::move(requests);
     }
     if (!asked.state().is_null()) {
-        throw mcp_exception(error_code::internal_error,
-                            "input_required carries a state, which cannot be protected");
+        const std::int64_t now = state_now();
+        result["requestState"] = detail::seal_state(
+            request_state_codec_.get(), {caller, req.method, req.params, now},
+            asked.state(), request_state_ttl_sec_, max_request_state_bytes_,
+            max_json_depth_);
     }
     if (result.size() == 1) {
         throw mcp_exception(error_code::internal_error,
@@ -5826,6 +5889,10 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     // another thread must be seen by the reader (flag or self-pipe byte),
     // and nothing may clear the flag again.
     stdio_stop_requested_ = false;
+    if (request_state_codec_ && request_state_ttl_sec_ == 0) {
+        LOG_WARNING("request_state_ttl_sec is 0: every requestState has expired "
+                    "by the time it comes back");
+    }
     // Admit under the pipe mutex, publishing the done-future in the same
     // critical section that flips stdio_active_: a stop() that observes the
     // transport as active can then always copy a valid future afterwards,

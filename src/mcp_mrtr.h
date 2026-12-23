@@ -9,9 +9,12 @@
 #ifndef MCP_MRTR_H
 #define MCP_MRTR_H
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "mcp_message.h"
+#include "mcp_request_state.h"
 
 namespace mcp {
 
@@ -36,6 +39,30 @@ void read_input_responses(const json& params, request_context& ctx);
 // declared. Empty when there is nothing to ask. Throws mcp_exception:
 // internal_error for a handler's mistake, -32021 for a missing capability.
 json checked_input_requests(const json& requests, const json& capabilities);
+
+// What a state is bound to besides the application's value.
+struct state_binding {
+    const state_caller& caller;
+    const std::string& method;
+    const json& params;  // the whole params; the retry fields are left out
+    std::int64_t now;    // unix seconds
+};
+
+// The requestState for value. Throws mcp_exception(internal_error) when it
+// cannot be protected or would not be accepted back.
+std::string seal_state(request_state_codec* codec, const state_binding& binding,
+                       const json& value, unsigned int ttl_sec,
+                       std::size_t max_bytes, std::size_t max_depth);
+
+// The application's value back from params' requestState. Any failure logs its
+// cause and throws mcp_exception(invalid_params, kInvalidStateMessage).
+json open_state(request_state_codec* codec, const state_binding& binding,
+                const json& sealed, std::size_t max_bytes, std::size_t max_depth);
+
+#ifdef MCP_SSL
+// Lowercase hex. Throws std::runtime_error if OpenSSL fails.
+std::string sha256_hex(const std::string& data);
+#endif
 
 }  // namespace detail
 }  // namespace mcp

@@ -59,6 +59,15 @@ struct server_test_access {
     static json process(server &srv, const request &req, const std::string &sid) {
         return srv.process_request(req, sid);
     }
+    // A request as a transport hands it in for an authenticated caller.
+    static json process_as(server &srv, const request &req,
+                           const detail::state_caller &caller) {
+        return srv.process_request(req, "", "", "", nullptr, caller);
+    }
+    static void set_state_clock(
+        server &srv, std::function<std::chrono::system_clock::time_point()> clock) {
+        srv.state_clock_ = std::move(clock);
+    }
     static size_t log_level_entries(server &srv) {
         std::lock_guard<std::mutex> lock(srv.mutex_);
         return srv.session_log_levels_.size();
