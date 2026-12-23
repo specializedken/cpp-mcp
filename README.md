@@ -248,10 +248,10 @@ With the default `protocol_eras::both` the same process serves both eras; the fi
 
 - **Discover probe.** A dual-era client sends `server/discover` first, with the modern `_meta` fields. A `DiscoverResult` means the server is modern; an unsupported version gets `-32022` with `data.supported` (a recognised modern error, so the client must not fall back); any other error (a legacy-only server answers `-32600` before `initialize`) means the client falls back to `initialize`. A modern client needs no `initialize` at all: every request stands on its own `_meta`.
 - **Era of the process.** A request with modern `_meta` is served statelessly until the client completes the legacy handshake (`initialize`, then `notifications/initialized`). From then on the process is legacy: modern `_meta` is ignored and the legacy rules apply to every later request. A `notifications/initialized` with no answered `initialize` before it is ignored (a warning goes to stderr), and always under `protocol_eras::modern`, which also refuses `initialize` with the supported versions in `error.data.supported`.
-- **No server-to-client requests, no unsolicited notifications.** While the process is not legacy-initialized, `send_request`, `broadcast_notification`, `broadcast_log` and the session-id forms of `send_log` and `send_progress` write nothing (a warning goes to stderr). What a modern client receives is its replies and, for an in-flight request, `send_progress(ctx, ...)` and `send_log(ctx, ...)` output (logs only when the request carried `logLevel`). Under a legacy-initialized process all of these work as before.
+- **No server-to-client requests, no unsolicited notifications.** While the process is not legacy-initialized, `send_request`, `broadcast_notification`, `broadcast_log` and the session-id forms of `send_log` and `send_progress` write nothing (a warning goes to stderr). What a modern client receives is its replies, the messages of its `subscriptions/listen` streams and, for an in-flight request, `send_progress(ctx, ...)` and `send_log(ctx, ...)` output (logs only when the request carried `logLevel`). Under a legacy-initialized process all of these work as before.
 - **Cancellation.** `notifications/cancelled` reaches a modern request whether it is running or still queued. After it, the server writes nothing more for that request: no progress, no log and no reply. A cancel that arrives after the handler has returned is ignored and the reply goes out. A cancel can let at most one line through that was already being written when it was read. Legacy requests keep their replies after a cancel, but a legacy request cancelled while queued now sees the cancel from the start. Handlers should poll `is_cancelled(ctx)`.
 - **One id namespace.** Modern and legacy requests share one id space per process: an id is refused with `-32600` "Duplicate request id" from the moment it is read until its reply is written, and is accepted again after that.
-- **Shutdown.** Closing stdin cancels nothing: queued and running requests finish, their replies are written, then `start_stdio()` returns. A handler that ignores `is_cancelled` therefore keeps `start_stdio()` from returning after EOF; there is no timeout.
+- **Shutdown.** Closing stdin cancels no request (it does drop every `subscriptions/listen`): queued and running requests finish, their replies are written, then `start_stdio()` returns. A handler that ignores `is_cancelled` therefore keeps `start_stdio()` from returning after EOF; there is no timeout.
 - **Client responses.** A modern client must not send JSON-RPC responses. One that does is ignored, never answered, with a stderr warning. A legacy session answers server requests legitimately, so no warning there.
 
 ### Behaviour changes
@@ -415,8 +415,11 @@ srv_conf.cache_overrides["tools/list"] = {99, "public"};  // per method
 ```
 
 `server/discover` is served statelessly too: it answers with the
-`supportedVersions` built from the configured eras, the configured
-capabilities, `instructions` when set, and the cache fields. A dual-era
+`supportedVersions` built from the configured eras, the capabilities,
+`instructions` when set, and the cache fields. A modern caller gets the
+configured capabilities plus the change-notification flags described under
+`subscriptions/listen`; `initialize` and a legacy caller get the configured
+ones unchanged. A dual-era
 client can probe it before `initialize` to find out which eras the server
 speaks.
 
@@ -503,6 +506,98 @@ reachable through a chain of `properties` keys.
 Browser clients: the preflight echoes the requested headers that are in the
 allowed set, which includes `Mcp-Method`, `Mcp-Name` and the `Mcp-Param-*`
 names of the registered tools. Modern responses expose only `Retry-After`.
+
+### `subscriptions/listen` (2026-07-28)
+
+A modern client asks for change notifications with one long-lived request, on
+`/mcp` or over stdio. Legacy sessions get `-32601` for it and keep their own
+`resources/subscribe`, which is accepted as before and delivers nothing;
+`broadcast_notification` remains the way to reach them.
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+ "params": {
+   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+             "io.modelcontextprotocol/clientCapabilities": {}},
+   "notifications": {"toolsListChanged": true,
+                     "resourceSubscriptions": ["file:///config.json"]}}}
+```
+
+**Filter.** `notifications` is required and must be an object.
+`toolsListChanged`, `promptsListChanged` and `resourcesListChanged` must be
+booleans, `resourceSubscriptions` an array of strings, or the reply is
+`-32602`. Other fields are ignored.
+
+**Acknowledgment.** The first message of a subscription is
+`notifications/subscriptions/acknowledged`, holding the part of the filter the
+server will honour:
+
+- a flag, when the client sent `true` and the server declares `listChanged`
+  for that kind;
+- the URIs that name a registered resource or match a registered template at
+  that moment, when the server declares `resources.subscribe`. The others are
+  left out.
+
+An empty result is still a valid subscription. Every message of a
+subscription carries `_meta["io.modelcontextprotocol/subscriptionId"]`, the
+`id` of the listen request as sent.
+
+**Declared capabilities.** A kind is served when `set_capabilities` has its key
+(`tools`, `prompts`, `resources`) or something of that kind is registered. For
+a served kind, modern clients are told `listChanged: true` (and
+`subscribe: true` for resources), unless the configured value says `false`.
+**If you register the first tool, prompt or resource of a kind after clients
+may already be listening, configure the key up front**, for example
+`srv.set_capabilities({{"tools", mcp::json::object()}})`; otherwise those
+listeners were not granted that kind and hear nothing about it.
+
+**Events.** `register_tool`, `register_prompt`, `register_resource` and
+`register_resource_template` send the matching `list_changed`. Changes to a
+resource's content are yours to report:
+
+```cpp
+srv.notify_resource_updated("file:///config.json");  // any thread
+```
+
+It reaches the subscriptions that hold exactly that URI. Publishing only
+queues, so it never waits for a client. Progress and log notifications belong
+to their request and never appear on a subscription.
+
+**Bounds.**
+
+| Field | Default | Meaning (`0` = unlimited) |
+|-------|---------|---------------------------|
+| `max_subscriptions` | 16 | open subscriptions, all clients together |
+| `max_subscriptions_per_principal` | 4 | per principal reported by the detailed auth handler; without one only the total applies |
+| `max_subscription_queue` | 256 | messages waiting on one subscription; `0` lets a client that does not read grow the server's memory |
+| `max_resource_subscriptions` | 256 | URIs in one listen; more is `-32602` |
+
+A listen over either of the first two is refused with `-32603 "Server busy"`
+(HTTP 503 and `Retry-After: 1`). Listens do not count against
+`max_concurrent_calls`, but over HTTP each one parks an HTTP worker while it is
+open: keep `max_subscriptions + max_concurrent_calls` below
+`http_thread_pool_size` (`start()` warns otherwise), and count legacy SSE
+streams too. A subscription whose queue is full is ended by the server, which
+is the client's cue to listen again and re-read the lists.
+
+**Over HTTP** the reply is always an SSE stream (status 200), with a keepalive
+comment while idle (`MCP_SSE_KEEPALIVE_MS`). The client ends the subscription
+by closing the stream. With `require_accept_header` on, the usual `Accept`
+rule applies; with it off, the stream is sent whatever `Accept` says.
+
+**Over stdio** all subscriptions share stdout; tell them apart by the
+subscription id. The client ends one with `notifications/cancelled` naming the
+listen id, after which nothing more is written for it (a message already being
+written may still arrive). The id stays in use while the subscription is open.
+Closing stdin drops every subscription without a word.
+
+**When the server ends one** (`stop()`, or a full queue) it sends the final
+response to the listen request, `{"resultType": "complete", ...}`, then closes
+the stream over HTTP, or sends `notifications/cancelled` for the listen id over
+stdio. `stop()` discards notifications not yet written. Over HTTP a client that
+stopped reading delays it by a few write timeouts at most. **Over stdio a
+client that stopped reading stdout can block `stop()`**, on subscription
+messages as on replies: the write to the pipe has no timeout.
 
 ### Server-to-Client Notifications
 

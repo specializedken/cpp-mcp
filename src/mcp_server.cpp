@@ -89,6 +89,7 @@ constexpr const char* kMetaClientCapabilities = "io.modelcontextprotocol/clientC
 constexpr const char* kMetaClientInfo = "io.modelcontextprotocol/clientInfo";
 constexpr const char* kMetaLogLevel = "io.modelcontextprotocol/logLevel";
 constexpr const char* kMetaServerInfo = "io.modelcontextprotocol/serverInfo";
+constexpr const char* kMetaSubscriptionId = "io.modelcontextprotocol/subscriptionId";
 
 // Methods the 2026-07-28 revision removed from the core: sessions and the
 // initialize handshake, ping, session logging, roots notifications, resource
@@ -1122,6 +1123,11 @@ server::server(const server::configuration& conf)
     , cache_scope_(conf.cache_scope)
     , cache_overrides_(conf.cache_overrides)
 {
+    max_subscriptions_ = conf.max_subscriptions;
+    max_subscriptions_per_principal_ = conf.max_subscriptions_per_principal;
+    max_subscription_queue_ = conf.max_subscription_queue;
+    max_resource_subscriptions_ = conf.max_resource_subscriptions;
+
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
         if (!file_exists(*conf.ssl.server_cert_path)) {
@@ -1191,8 +1197,14 @@ server::server(const server::configuration& conf)
                 // The capability set is open and app-configured; report it
                 // as configured. A null default becomes an empty object,
                 // which is what the schema asks for.
-                result["capabilities"] =
-                    reg->capabilities.is_object() ? reg->capabilities : json::object();
+                // A modern caller is also told which change notifications
+                // subscriptions/listen will deliver.
+                if (ctx.modern_request) {
+                    result["capabilities"] = modern_capabilities(*reg);
+                } else {
+                    result["capabilities"] =
+                        reg->capabilities.is_object() ? reg->capabilities : json::object();
+                }
                 if (!reg->instructions.empty()) {
                     result["instructions"] = reg->instructions;
                 }
@@ -1321,6 +1333,16 @@ bool server::start(bool blocking) {
                     "): slow calls can occupy every worker and starve other methods");
     }
 
+    // Every open listen stream parks a worker for as long as it lives.
+    if (max_subscriptions_ == 0 || max_concurrent_calls_ == 0 ||
+        std::uint64_t{max_subscriptions_} + max_concurrent_calls_ >=
+            http_thread_pool_size_) {
+        LOG_WARNING("max_subscriptions (", max_subscriptions_,
+                    ") plus max_concurrent_calls (", max_concurrent_calls_,
+                    ") is not below http_thread_pool_size (", http_thread_pool_size_,
+                    "): listen streams and slow calls can occupy every worker");
+    }
+
     // Bind on THIS thread, so start() returns the bind outcome as a fact.
     //
     // listen() bundles bind and accept-loop, so running it on the worker
@@ -1447,6 +1469,9 @@ void server::stop_impl() {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
     }
+    // Listen streams end with their final result. Queued now, so their
+    // writers can finish before anything below joins them.
+    end_all_subscriptions();
     // Close every streamed-reply route before anything joins: the sweep
     // moves the whole table out under the routing lock, then closes each
     // stream outside both locks, so providers wake at once and no route can
@@ -1797,7 +1822,7 @@ context_method_handler server::make_resources_templates_list_handler() {
 }
 
 void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->resources[path] = resource;
     registry_ = std::move(next);
@@ -1863,6 +1888,10 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
         method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
+
+    lock.unlock();
+    publish("notifications/resources/list_changed", nullptr,
+            [](const subscription& sub) { return sub.resources_changed; });
 }
 
 void server::register_resource_template(
@@ -1880,7 +1909,7 @@ void server::register_resource_template(
         throw std::invalid_argument(template_error);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->resource_templates.push_back(
         {uri_template, name, mime_type, description, std::move(handler)});
@@ -1895,6 +1924,10 @@ void server::register_resource_template(
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
         method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
+
+    lock.unlock();
+    publish("notifications/resources/list_changed", nullptr,
+            [](const subscription& sub) { return sub.resources_changed; });
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
@@ -1910,7 +1943,7 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
         throw std::invalid_argument("tool '" + tool.name + "': " + schema_error);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->tools[tool.name] = std::make_pair(tool, std::move(handler));
     if (mirrored.empty()) {
@@ -2039,6 +2072,10 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
             return tool_result;
         };
     }
+
+    lock.unlock();
+    publish("notifications/tools/list_changed", nullptr,
+            [](const subscription& sub) { return sub.tools_changed; });
 }
 
 void server::register_prompt(const prompt& prompt, prompt_handler handler) {
@@ -2046,7 +2083,7 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
 }
 
 void server::register_prompt(const prompt& prompt, context_prompt_handler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->prompts[prompt.name] = std::make_pair(prompt, std::move(handler));
     registry_ = std::move(next);
@@ -2100,6 +2137,10 @@ void server::register_prompt(const prompt& prompt, context_prompt_handler handle
             return result;
         };
     }
+
+    lock.unlock();
+    publish("notifications/prompts/list_changed", nullptr,
+            [](const subscription& sub) { return sub.prompts_changed; });
 }
 
 void server::register_session_cleanup(const std::string& key, session_cleanup_handler handler) {
@@ -3542,6 +3583,12 @@ void server::post_modern(const httplib::Request& req, httplib::Response& res,
         }
     }
 
+    // A listen is answered with its own long-lived stream.
+    if (mcp_req.method == "subscriptions/listen") {
+        dispatch_listen(mcp_req, authorization.result.principal, res);
+        return;
+    }
+
     // Mcp-Param-*: the arguments a tool's x-mcp-header annotations mirror.
     if (mcp_req.method == "tools/call" && mcp_req.params.is_object() &&
         mcp_req.params.contains("name") && mcp_req.params["name"].is_string()) {
@@ -3590,6 +3637,402 @@ void server::post_modern(const httplib::Request& req, httplib::Response& res,
                                   authorization.result.principal);
     res.status = modern_status_for(result);
     res.set_content(wire(result), "application/json");
+}
+
+json server::modern_capabilities(const registry& reg) {
+    json caps = reg.capabilities.is_object() ? reg.capabilities : json::object();
+    // A kind is served when the application configured it or registered
+    // something of it. Only absent flags are filled: an explicit false is
+    // the application's answer.
+    const auto advertise = [&caps](const char* kind, bool registered,
+                                   std::initializer_list<const char*> flags) {
+        if (!caps.contains(kind) && !registered) {
+            return;
+        }
+        json& entry = caps[kind];
+        if (entry.is_null()) {
+            entry = json::object();
+        }
+        if (!entry.is_object()) {
+            return;
+        }
+        for (const char* flag : flags) {
+            if (!entry.contains(flag)) {
+                entry[flag] = true;
+            }
+        }
+    };
+    advertise("tools", !reg.tools.empty(), {"listChanged"});
+    advertise("prompts", !reg.prompts.empty(), {"listChanged"});
+    advertise("resources",
+              !reg.resources.empty() || !reg.resource_templates.empty(),
+              {"listChanged", "subscribe"});
+    return caps;
+}
+
+server::listen_outcome server::open_subscription(const request& req,
+                                                 const std::string& principal,
+                                                 bool stdio) {
+    listen_outcome out;
+    const auto invalid = [&](const std::string& message) {
+        out.error = response::create_error(req.id, error_code::invalid_params, message)
+                        .to_json();
+        return out;
+    };
+
+    if (!req.params.is_object() || !req.params.contains("notifications") ||
+        !req.params["notifications"].is_object()) {
+        return invalid("Missing or invalid 'notifications' parameter");
+    }
+    const json& filter = req.params["notifications"];
+    for (const char* name : {"toolsListChanged", "promptsListChanged",
+                             "resourcesListChanged"}) {
+        if (filter.contains(name) && !filter[name].is_boolean()) {
+            return invalid(std::string("notifications.") + name + " must be a boolean");
+        }
+    }
+    if (filter.contains("resourceSubscriptions")) {
+        const json& uris = filter["resourceSubscriptions"];
+        if (!uris.is_array() ||
+            !std::all_of(uris.begin(), uris.end(),
+                         [](const json& uri) { return uri.is_string(); })) {
+            return invalid("notifications.resourceSubscriptions must be an array of strings");
+        }
+        if (max_resource_subscriptions_ > 0 &&
+            uris.size() > max_resource_subscriptions_) {
+            return invalid("Too many resource subscriptions");
+        }
+    }
+
+    // The agreed subset: what the client asked for and this server declares.
+    const auto reg = snapshot();
+    const json caps = modern_capabilities(*reg);
+    const auto declares = [&caps](const char* kind, const char* flag) {
+        return caps.contains(kind) && caps[kind].is_object() &&
+               caps[kind].contains(flag) && caps[kind][flag] == true;
+    };
+    auto sub = std::make_shared<subscription>();
+    sub->id = req.id;
+    sub->principal = principal;
+    sub->stdio = stdio;
+    json agreed = json::object();
+    const auto agree = [&](const char* name, const char* kind, bool& wanted) {
+        wanted = filter.contains(name) && filter[name].get<bool>() &&
+                 declares(kind, "listChanged");
+        if (wanted) {
+            agreed[name] = true;
+        }
+    };
+    agree("toolsListChanged", "tools", sub->tools_changed);
+    agree("promptsListChanged", "prompts", sub->prompts_changed);
+    agree("resourcesListChanged", "resources", sub->resources_changed);
+    if (filter.contains("resourceSubscriptions") && declares("resources", "subscribe")) {
+        json uris = json::array();
+        for (const auto& entry : filter["resourceSubscriptions"]) {
+            const std::string uri = entry.get<std::string>();
+            bool known = reg->resources.count(uri) != 0;
+            for (const auto& tmpl : reg->resource_templates) {
+                if (known) {
+                    break;
+                }
+                std::map<std::string, std::string> captures;
+                known = match_uri_template(tmpl.uri_template, uri, captures);
+            }
+            if (known && sub->resource_uris.insert(uri).second) {
+                uris.push_back(uri);
+            }
+        }
+        if (!uris.empty()) {
+            agreed["resourceSubscriptions"] = std::move(uris);
+        }
+    }
+
+    const json subscription_meta = {{kMetaSubscriptionId, req.id}};
+    const json ack = {{"jsonrpc", "2.0"},
+                      {"method", "notifications/subscriptions/acknowledged"},
+                      {"params", {{"_meta", subscription_meta},
+                                  {"notifications", agreed}}}};
+    sub->queue.push_back(wire(ack));
+    const json result = finish_modern_result(
+        req.method, json{{"_meta", subscription_meta}});
+    std::string closing = wire(response::create_success(req.id, result).to_json());
+    if (stdio) {
+        // Over stdio the server also says which request it tore down. One
+        // message, two lines: the id is free only once both are on the way.
+        closing += "\n" + wire({{"jsonrpc", "2.0"},
+                                {"method", "notifications/cancelled"},
+                                {"params", {{"requestId", req.id},
+                                            {"_meta", subscription_meta}}}});
+    }
+    sub->final_messages.push_back(std::move(closing));
+
+    {
+        std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+        // running_ is read under this lock: stop_impl() clears it before it
+        // ends the subscriptions, so none can be added behind that sweep.
+        bool full = !running_ || (max_subscriptions_ > 0 &&
+                                  subscriptions_.size() >= max_subscriptions_);
+        if (!full && !principal.empty() && max_subscriptions_per_principal_ > 0) {
+            const auto held = std::count_if(
+                subscriptions_.begin(), subscriptions_.end(),
+                [&](const auto& other) { return other->principal == principal; });
+            full = static_cast<size_t>(held) >= max_subscriptions_per_principal_;
+        }
+        if (!full) {
+            subscriptions_.push_back(sub);
+            out.opened = std::move(sub);
+            return out;
+        }
+    }
+    out.busy = true;
+    out.error = response::create_error(req.id, error_code::internal_error, "Server busy")
+                    .to_json();
+    return out;
+}
+
+void server::close_subscription(const std::shared_ptr<subscription>& sub) {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    subscriptions_.erase(
+        std::remove(subscriptions_.begin(), subscriptions_.end(), sub),
+        subscriptions_.end());
+}
+
+void server::end_all_subscriptions() {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    for (const auto& sub : subscriptions_) {
+        // Events not yet written are dropped, so a slow reader cannot
+        // stretch the shutdown, also on a stream a full queue already ended.
+        // The acknowledgment stays: nothing may precede it, the result
+        // included.
+        const size_t kept = sub->ack_unsent ? 1 : 0;
+        if (!sub->ending) {
+            sub->queue.erase(sub->queue.begin() + kept, sub->queue.end());
+            end_subscription(*sub);
+        } else if (sub->queue.size() > kept + sub->final_messages.size()) {
+            sub->queue.erase(sub->queue.begin() + kept,
+                             sub->queue.end() - sub->final_messages.size());
+        }
+        sub->cv.notify_all();
+    }
+    stdio_listen_cv_.notify_all();
+}
+
+void server::end_subscription(subscription& sub) {
+    sub.queue.insert(sub.queue.end(), sub.final_messages.begin(),
+                     sub.final_messages.end());
+    sub.ending = true;
+}
+
+void server::publish(const char* method, const std::string* uri,
+                     const std::function<bool(const subscription&)>& wanted) {
+    size_t overflowed = 0;
+    {
+        std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+        for (const auto& sub : subscriptions_) {
+            if (sub->ending || !wanted(*sub)) {
+                continue;
+            }
+            if (max_subscription_queue_ > 0 &&
+                sub->queue.size() >= max_subscription_queue_) {
+                // What is queued still goes out, then the final result: the
+                // client learns it has to listen again and re-read.
+                end_subscription(*sub);
+                ++overflowed;
+            } else {
+                json params = {{"_meta", {{kMetaSubscriptionId, sub->id}}}};
+                if (uri != nullptr) {
+                    params["uri"] = *uri;
+                }
+                sub->queue.push_back(wire(
+                    {{"jsonrpc", "2.0"}, {"method", method}, {"params", params}}));
+            }
+            sub->cv.notify_all();
+        }
+        stdio_listen_cv_.notify_all();
+    }
+    if (overflowed > 0) {
+        LOG_WARNING("Ending ", overflowed, " subscription(s): more than ",
+                    max_subscription_queue_, " messages waiting");
+    }
+}
+
+void server::notify_resource_updated(const std::string& uri) {
+    publish("notifications/resources/updated", &uri,
+            [&uri](const subscription& sub) {
+                return sub.resource_uris.count(uri) != 0;
+            });
+}
+
+void server::dispatch_listen(const request& req, const std::string& principal,
+                             httplib::Response& res) {
+    listen_outcome outcome = open_subscription(req, principal, false);
+    if (!outcome.opened) {
+        if (outcome.busy) {
+            res.set_header("Retry-After", "1");
+            res.status = 503;
+        } else {
+            res.status = modern_status_for(outcome.error);
+        }
+        res.set_content(wire(outcome.error), "application/json");
+        return;
+    }
+
+    const auto sub = std::move(outcome.opened);
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [this, sub](size_t, httplib::DataSink& sink) {
+            return write_listen_stream(sub, sink);
+        },
+        // Runs however the response ends, also when the provider was never
+        // called, so the subscription cannot outlive its stream.
+        [this, sub](bool) { close_subscription(sub); });
+}
+
+bool server::cancel_stdio_subscription(const json& id) {
+    const std::string key = id.dump();
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    const auto it = std::find_if(
+        subscriptions_.begin(), subscriptions_.end(),
+        [&](const auto& sub) { return sub->stdio && sub->id.dump() == key; });
+    if (it == subscriptions_.end()) {
+        return false;
+    }
+    subscriptions_.erase(it);
+    return true;
+}
+
+void server::drop_stdio_subscriptions() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> subscriptions_lock(subscriptions_mutex_);
+    for (const auto& sub : subscriptions_) {
+        if (sub->stdio) {
+            stdio_pending_.erase(sub->id.dump());
+        }
+    }
+    subscriptions_.erase(
+        std::remove_if(subscriptions_.begin(), subscriptions_.end(),
+                       [](const auto& sub) { return sub->stdio; }),
+        subscriptions_.end());
+}
+
+// Writes one message per subscription in turn. It waits for work and on its
+// own writes, never on anything else.
+void server::stdio_listen_writer() {
+    server_thread_scope scope(this);
+    size_t turn = 0;
+    while (true) {
+        std::shared_ptr<subscription> sub;
+        std::string message;
+        bool closing = false;
+        {
+            std::unique_lock<std::mutex> lock(subscriptions_mutex_);
+            const auto next = [&] {
+                const size_t count = subscriptions_.size();
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t at = (turn + i) % count;
+                    if (subscriptions_[at]->stdio && !subscriptions_[at]->queue.empty()) {
+                        sub = subscriptions_[at];
+                        turn = at + 1;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            bool found = false;
+            stdio_listen_cv_.wait(lock, [&] {
+                found = next();
+                return found || stdio_listen_stop_;
+            });
+            if (!found) {
+                return;  // stopping, and everything queued is written
+            }
+            message = std::move(sub->queue.front());
+            sub->queue.pop_front();
+            sub->ack_unsent = false;
+            closing = sub->ending && sub->queue.empty();
+        }
+        if (closing) {
+            // Free the id and the slot before the client can read the result.
+            // A cancel that got here first wins: nothing is written then.
+            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> subscriptions_lock(subscriptions_mutex_);
+            const auto it = std::find(subscriptions_.begin(), subscriptions_.end(), sub);
+            if (it == subscriptions_.end()) {
+                continue;
+            }
+            subscriptions_.erase(it);
+            stdio_pending_.erase(sub->id.dump());
+        }
+        stdio_write_line(message);
+    }
+}
+
+void server::join_stdio_listen_writer() {
+    if (!stdio_listen_thread_.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+        stdio_listen_stop_ = true;
+    }
+    stdio_listen_cv_.notify_all();
+    stdio_listen_thread_.join();
+}
+
+// Parks the HTTP worker for the life of the stream. It writes everything in
+// one provider call: httplib looks for a server shutdown only between calls,
+// so the final result still goes out during stop().
+bool server::write_listen_stream(const std::shared_ptr<subscription>& sub,
+                                 httplib::DataSink& sink) {
+    using clock = std::chrono::steady_clock;
+    const std::chrono::milliseconds interval(listen_keepalive_ms_.load());
+    auto keepalive_at = clock::now() + interval;
+    while (true) {
+        std::string message;
+        {
+            std::unique_lock<std::mutex> lock(subscriptions_mutex_);
+            if (sub->queue.empty() && !sub->ending) {
+                const auto until_keepalive =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        keepalive_at - clock::now());
+                sub->cv.wait_for(
+                    lock,
+                    std::max(std::chrono::milliseconds(0),
+                             std::min(until_keepalive,
+                                      std::chrono::milliseconds(MCP_SSE_PEER_CHECK_MS))),
+                    [&] { return !sub->queue.empty() || sub->ending; });
+            }
+            if (!sub->queue.empty()) {
+                message = std::move(sub->queue.front());
+                sub->queue.pop_front();
+                sub->ack_unsent = false;
+            } else if (sub->ending) {
+                break;
+            }
+        }
+        if (!message.empty()) {
+            const std::string frame = "event: message\r\ndata: " + message + "\r\n\r\n";
+            if (!sink.write(frame.data(), frame.size())) {
+                return false;
+            }
+        } else {
+            // Idle: look for a client that closed the stream.
+            if (!sink.is_writable()) {
+                return false;
+            }
+            if (clock::now() < keepalive_at) {
+                continue;
+            }
+            if (!sink.write(":\n\n", 3)) {
+                return false;
+            }
+        }
+        keepalive_at = clock::now() + interval;
+    }
+    sink.done();
+    return true;
 }
 
 // The single decision point for the streamed-reply trigger: a request whose
@@ -4134,7 +4577,9 @@ json server::process_request(const request& req,
                 // registers its entry. Unknown ids stay ignored.
                 if (session_id == stdio_session_id_) {
                     auto pending = stdio_pending_.find(rid);
-                    if (pending != stdio_pending_.end()) {
+                    if (cancel_stdio_subscription(req.params["requestId"])) {
+                        stdio_pending_.erase(rid);
+                    } else if (pending != stdio_pending_.end()) {
                         pending->second = true;
                     }
                 }
@@ -4328,6 +4773,20 @@ json server::serve_modern_request(const request& req, const json& meta,
                    req.id, error_code::method_not_found,
                    "Method not found: " + req.method)
             .to_json();
+    }
+
+    // A stdio listen is not a running handler: it opens its subscription
+    // here, on the reader, and reply_suppressed tells the caller that no
+    // reply is due. Over HTTP the transport never gets this far.
+    if (req.method == "subscriptions/listen" && session_id == stdio_session_id_ &&
+        reply_suppressed != nullptr) {
+        listen_outcome outcome = open_subscription(req, principal, true);
+        if (!outcome.opened) {
+            return outcome.error;
+        }
+        stdio_listen_cv_.notify_all();
+        *reply_suppressed = true;
+        return json::object();
     }
 
     // Find the registered method handler, the same single-lock lookup the
@@ -5412,6 +5871,9 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
     // its cleanup hooks run exactly once, and stop() learns start_stdio has
     // returned. The descriptors belong to the caller and stay open.
     if (eof) {
+        // A listen never finishes by itself. Dropped first, so handlers that
+        // still run publish into nothing.
+        drop_stdio_subscriptions();
         thread_pool_.wait_idle();
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
@@ -5423,7 +5885,11 @@ void server::start_stdio_impl(int in_fd, int out_fd) {
         // wait_idle outside mutex_: running handlers need it for their
         // in-flight bookkeeping, and holding it here would deadlock them.
         thread_pool_.wait_idle();
+        // stop() has done this already; a failed poll has not.
+        end_all_subscriptions();
     }
+    // Writes the closing messages, if any, before the writer goes dead.
+    join_stdio_listen_writer();
     {
         std::lock_guard<std::mutex> lock(stdio_writer_mutex_);
         stdio_writer_dead_ = true;  // nothing writes to the fd afterwards
@@ -5541,6 +6007,28 @@ void server::stdio_handle_frame(const std::string& line) {
     if (!accepted) {
         stdio_write_error(req.id, error_code::invalid_request,
                           "Duplicate request id");
+        return;
+    }
+    // A modern listen never finishes on its own, so it takes no pool task.
+    // It goes through the same checks as any modern request, inline, which
+    // also puts it in place before a following cancel is read.
+    if (req.method == "subscriptions/listen" && protocol_eras_ != protocol_eras::legacy &&
+        !stdio_legacy_active() && req.params.is_object() &&
+        req.params.contains("_meta") && req.params["_meta"].is_object() &&
+        req.params["_meta"].contains(kMetaProtocolVersion)) {
+        if (!stdio_listen_thread_.joinable()) {
+            stdio_listen_thread_ = std::thread([this] { stdio_listen_writer(); });
+        }
+        bool opened = false;
+        const json result = process_request(req, stdio_session_id_, stdio_session_id_,
+                                            "", &opened);
+        if (!opened) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stdio_pending_.erase(pending_id);
+            }
+            stdio_write_line(wire(result));
+        }
         return;
     }
     // Requests are dispatched to the thread pool: replies go out as they

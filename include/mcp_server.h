@@ -734,6 +734,42 @@ public:
          */
         std::string auth_resource_metadata_url;
 
+        /**
+         * Cap on open subscriptions/listen streams (2026-07-28), all clients
+         * and both transports together (0 = unlimited). A listen over the
+         * cap is refused like a call over max_concurrent_calls: 503 +
+         * Retry-After and a JSON-RPC error body keeping the request id (the
+         * same JSON-RPC error on stdio). Listens do not count against
+         * max_concurrent_calls. Over HTTP each open listen parks one HTTP
+         * worker until it ends, so start() warns when this plus
+         * max_concurrent_calls is not below http_thread_pool_size, or when
+         * either is unlimited.
+         */
+        unsigned int max_subscriptions{ 16 };
+
+        /**
+         * Cap on open subscriptions/listen streams per authenticated
+         * principal (0 = unlimited). Applies only when the detailed auth
+         * handler reports a principal; otherwise only max_subscriptions
+         * does.
+         */
+        unsigned int max_subscriptions_per_principal{ 4 };
+
+        /**
+         * Messages one subscription may have waiting to be written
+         * (0 = unlimited, which lets a client that does not read grow the
+         * server's memory). On overflow the server ends that subscription
+         * with its final result, so the client listens again and re-reads
+         * the lists, instead of dropping events silently.
+         */
+        size_t max_subscription_queue{ 256 };
+
+        /**
+         * Most URIs one listen may name in resourceSubscriptions
+         * (0 = unlimited). A longer list is refused with -32602.
+         */
+        size_t max_resource_subscriptions{ 256 };
+
         #ifdef MCP_SSL        
         /**
          * @brief SSL configuration settings.
@@ -906,6 +942,20 @@ public:
      */
     void register_prompt(const prompt& prompt, prompt_handler handler);
     void register_prompt(const prompt& prompt, context_prompt_handler handler);
+
+    /**
+     * @brief Tell listening clients that a resource changed
+     *
+     * Sends notifications/resources/updated to every subscriptions/listen
+     * stream that subscribed to exactly this URI. Safe from any thread, a
+     * handler included: it only queues and never waits for a client. Legacy
+     * sessions get nothing from it.
+     *
+     * The list_changed notifications need no call: the register_* functions
+     * send them.
+     * @param uri The URI, spelled as the client subscribed to it
+     */
+    void notify_resource_updated(const std::string& uri);
 
     /**
      * @brief Register a session cleanup handler
@@ -1318,6 +1368,90 @@ private:
     void handle_mcp_post(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_get(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_delete(const httplib::Request& req, httplib::Response& res);
+
+    // One open subscriptions/listen stream. Everything but id, principal,
+    // final_messages and the filter changes under subscriptions_mutex_.
+    struct subscription {
+        json id;                 // the listen request id, as sent
+        std::string principal;   // empty: no per-principal bound
+        bool tools_changed = false;
+        bool prompts_changed = false;
+        bool resources_changed = false;
+        std::set<std::string> resource_uris;
+        // Serialized messages waiting to be written, oldest first. The
+        // acknowledgment is the first one ever queued.
+        std::deque<std::string> queue;
+        // The messages that close the stream from the server side, built
+        // when the subscription opens.
+        std::vector<std::string> final_messages;
+        bool ack_unsent = true;
+        // Written by the stdio writer thread instead of an HTTP worker.
+        bool stdio = false;
+        // The final messages are queued: nothing more is accepted.
+        bool ending = false;
+        std::condition_variable cv;
+    };
+
+    // subscriptions_mutex_ is a leaf lock: nothing else is locked and
+    // nothing is written while it is held.
+    mutable std::mutex subscriptions_mutex_;
+    std::vector<std::shared_ptr<subscription>> subscriptions_;
+    unsigned int max_subscriptions_ = 16;
+    unsigned int max_subscriptions_per_principal_ = 4;
+    size_t max_subscription_queue_ = 256;
+    size_t max_resource_subscriptions_ = 256;
+    // How long an idle listen stream waits before a keepalive comment.
+    // A member only so tests can shorten it.
+    std::atomic<int> listen_keepalive_ms_{MCP_SSE_KEEPALIVE_MS};
+
+    // The capabilities a modern client is told: the configured ones plus
+    // the listChanged and subscribe flags for what the server serves.
+    static json modern_capabilities(const registry& reg);
+
+    struct listen_outcome {
+        std::shared_ptr<subscription> opened;
+        json error;          // the error response when nothing was opened
+        bool busy = false;   // refused for a bound or because of shutdown
+    };
+
+    // Validate a listen request and open its subscription, with the
+    // acknowledgment queued.
+    listen_outcome open_subscription(const request& req,
+                                     const std::string& principal,
+                                     bool stdio);
+    // Forget a subscription whose stream is gone.
+    void close_subscription(const std::shared_ptr<subscription>& sub);
+    // Queue a notification on every subscription that wants it. A full
+    // queue ends that subscription. uri is added to the params when set.
+    void publish(const char* method, const std::string* uri,
+                 const std::function<bool(const subscription&)>& wanted);
+    // Queue the closing messages. Caller holds subscriptions_mutex_.
+    static void end_subscription(subscription& sub);
+    // Queue the closing messages of every subscription, for stop().
+    void end_all_subscriptions();
+
+    // The stdio half of subscriptions/listen: no worker waits on a stream.
+    // One thread, started with the first listen, writes what the stdio
+    // subscriptions queue, so neither the reader nor a publisher blocks on
+    // a client that reads slowly.
+    void stdio_listen_writer();
+    // notifications/cancelled for a listen id: the subscription goes and
+    // nothing more is written for it. False when no listen has that id.
+    // Caller holds mutex_.
+    bool cancel_stdio_subscription(const json& id);
+    // EOF: the client is gone, so the subscriptions go silently.
+    void drop_stdio_subscriptions();
+    void join_stdio_listen_writer();
+    // Started and joined by the start_stdio() thread only.
+    std::thread stdio_listen_thread_;
+    std::condition_variable stdio_listen_cv_;
+    bool stdio_listen_stop_ = false;  // guarded by subscriptions_mutex_
+
+    // The HTTP half of subscriptions/listen.
+    void dispatch_listen(const request& req, const std::string& principal,
+                         httplib::Response& res);
+    bool write_listen_stream(const std::shared_ptr<subscription>& sub,
+                             httplib::DataSink& sink);
 
     // True when this request's reply streams: params._meta carries a
     // progressToken, or the request is modern (the configured eras allow
