@@ -497,6 +497,174 @@ TEST_F(ListenHttpTest, StopSendsTheFinalResultAndEndsTheStream) {
     EXPECT_EQ(server_test_access::subscription_count(*srv_), 0u);
 }
 
+// The method of a notification and the id it was delivered under.
+void expect_event(const json& message, const std::string& method, const json& id) {
+    EXPECT_EQ(message.value("method", ""), method) << message.dump();
+    EXPECT_FALSE(message.contains("id")) << message.dump();
+    if (message.contains("params")) {
+        EXPECT_EQ(message["params"]["_meta"][kSubId], id) << message.dump();
+    }
+}
+
+TEST_F(ListenHttpTest, ListChangesReachOnlyTheSubscriptionsThatAsked) {
+    start();
+    listen_stream tools, prompts, resources;
+    listen(tools, {{"toolsListChanged", true}}, "t");
+    listen(prompts, {{"promptsListChanged", true}}, "p");
+    listen(resources, {{"resourcesListChanged", true}}, 3);
+
+    register_prompt("second");
+    register_resource("file:///b.txt");
+    srv_->register_resource_template(
+        "other://{id}", "other", "text/plain", "another",
+        [](const std::string&, const std::map<std::string, std::string>&,
+           const std::string&) -> json { return json::object(); });
+    register_tool("second");
+
+    // Each stream's next message is its own kind: the registrations of the
+    // other kinds, all made before, did not reach it.
+    expect_event(tools.next(), "notifications/tools/list_changed", "t");
+    expect_event(prompts.next(), "notifications/prompts/list_changed", "p");
+    expect_event(resources.next(), "notifications/resources/list_changed", 3);
+    expect_event(resources.next(), "notifications/resources/list_changed", 3);
+
+    // Nothing else is queued behind them.
+    srv_->stop();
+    EXPECT_EQ(tools.next()["id"], "t");
+    EXPECT_EQ(prompts.next()["id"], "p");
+    EXPECT_EQ(resources.next()["id"], 3);
+}
+
+TEST_F(ListenHttpTest, ResourceUpdatesFollowTheAgreedUris) {
+    start();
+    listen_stream a, b;
+    listen(a, {{"resourceSubscriptions", {"file:///a.txt", "file:///later"}}}, 1);
+    listen(b, {{"resourceSubscriptions", {"item://9"}}}, 2);
+    // Registered after the listen: it was omitted from the agreed list.
+    register_resource("file:///later");
+
+    srv_->notify_resource_updated("file:///later");
+    srv_->notify_resource_updated("item://8");
+    srv_->notify_resource_updated("item://9");
+    srv_->notify_resource_updated("file:///a.txt");
+
+    const json first = a.next();
+    expect_event(first, "notifications/resources/updated", 1);
+    EXPECT_EQ(first["params"]["uri"], "file:///a.txt");
+    const json second = b.next();
+    expect_event(second, "notifications/resources/updated", 2);
+    EXPECT_EQ(second["params"]["uri"], "item://9");
+}
+
+TEST_F(ListenHttpTest, RequestScopedNotificationsStayOffTheListenStream) {
+    start();
+    srv_->register_tool(
+        tool_builder("noisy").with_description("noisy").build(),
+        [this](const json&, const request_context& ctx) -> json {
+            srv_->send_progress(ctx, "tok", 1, 1, "p");
+            srv_->send_log(ctx, "error", "l", "data");
+            // Also from a handler: an update only queues.
+            srv_->notify_resource_updated("file:///a.txt");
+            return json::array();
+        });
+    listen_stream stream;
+    json body = listen_body(kEverything, 1);
+    body["params"]["_meta"]["io.modelcontextprotocol/logLevel"] = "debug";
+    ASSERT_TRUE(stream.open(port_, body));
+    ASSERT_FALSE(stream.next().is_null());
+
+    json call = modern_body("tools/call", {{"name", "noisy"}}, 2);
+    call["params"]["_meta"]["progressToken"] = "tok";
+    call["params"]["_meta"]["io.modelcontextprotocol/logLevel"] = "debug";
+    httplib::Headers headers = modern_headers(call);
+    headers.emplace("Mcp-Name", "noisy");
+    auto res = cli_->Post("/mcp", headers, call.dump(), "application/json");
+    ASSERT_TRUE(res);
+    EXPECT_NE(res->body.find("notifications/progress"), std::string::npos) << res->body;
+
+    expect_event(stream.next(), "notifications/resources/updated", 1);
+    srv_->stop();
+    EXPECT_EQ(stream.next()["id"], 1);
+    EXPECT_EQ(stream.raw().find("notifications/progress"), std::string::npos);
+    EXPECT_EQ(stream.raw().find("notifications/message"), std::string::npos);
+}
+
+TEST_F(ListenHttpTest, AcknowledgmentPrecedesEventsUnderConcurrentRegistration) {
+    start([](server::configuration& c) { c.max_subscription_queue = 0; });
+    std::atomic<bool> done{false};
+    std::thread registrar([&] {
+        for (int i = 0; !done; ++i) {
+            register_tool("t" + std::to_string(i % 8));
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+    for (int i = 0; i < 40; ++i) {
+        listen_stream stream;
+        const json first = listen(stream, {{"toolsListChanged", true}}, i);
+        EXPECT_EQ(first.value("method", ""), "notifications/subscriptions/acknowledged")
+            << first.dump();
+        expect_event(stream.next(), "notifications/tools/list_changed", i);
+        stream.close();
+        EXPECT_TRUE(wait_subscriptions(0));
+    }
+    done = true;
+    registrar.join();
+}
+
+// A URI long enough that a few hundred updates fill any socket buffer.
+const std::string kBigUri = "item://" + std::string(32 * 1024, 'x');
+
+TEST_F(ListenHttpTest, FullQueueEndsThatSubscriptionOnly) {
+    start([](server::configuration& c) {
+        c.max_subscription_queue = 4;
+        c.write_timeout_sec = 10;
+        c.max_request_body_size = 1024 * 1024;
+    });
+    listen_stream slow, other;
+    ASSERT_TRUE(slow.open(port_, listen_body({{"resourceSubscriptions", {kBigUri}}}, 1),
+                          "", "application/json, text/event-stream", 4096));
+    listen(other, {{"toolsListChanged", true}}, 2);
+    ASSERT_TRUE(wait_subscriptions(2));
+    // The slow client reads nothing while these arrive.
+    for (int i = 0; i < 1000; ++i) srv_->notify_resource_updated(kBigUri);
+
+    int updates = 0;
+    json message = slow.next(5000);
+    EXPECT_EQ(message.value("method", ""), "notifications/subscriptions/acknowledged");
+    for (message = slow.next(5000);
+         message.value("method", "") == "notifications/resources/updated";
+         message = slow.next(5000)) {
+        ++updates;
+    }
+    EXPECT_GT(updates, 0);
+    EXPECT_LT(updates, 1000);
+    EXPECT_EQ(message["id"], 1) << message.dump().substr(0, 200);
+    EXPECT_EQ(message["result"]["_meta"][kSubId], 1);
+    EXPECT_TRUE(slow.ended(5000));
+    EXPECT_TRUE(wait_subscriptions(1));
+
+    register_tool("after");
+    expect_event(other.next(), "notifications/tools/list_changed", 2);
+}
+
+TEST_F(ListenHttpTest, StopIsBoundedWithAClientThatStoppedReading) {
+    start([](server::configuration& c) {
+        c.max_subscription_queue = 0;
+        c.write_timeout_sec = 1;
+    });
+    listen_stream stuck;
+    ASSERT_TRUE(stuck.open(port_, listen_body({{"resourceSubscriptions", {kBigUri}}}),
+                           "", "application/json, text/event-stream", 4096));
+    ASSERT_TRUE(wait_subscriptions(1));
+    for (int i = 0; i < 1000; ++i) srv_->notify_resource_updated(kBigUri);
+
+    const auto begin = std::chrono::steady_clock::now();
+    srv_->stop();
+    // A few write timeouts, not the minutes the queued updates would take.
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10));
+    EXPECT_EQ(server_test_access::subscription_count(*srv_), 0u);
+}
+
 }  // namespace
 
 #endif  // _WIN32

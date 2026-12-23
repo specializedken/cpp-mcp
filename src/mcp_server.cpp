@@ -1822,7 +1822,7 @@ context_method_handler server::make_resources_templates_list_handler() {
 }
 
 void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->resources[path] = resource;
     registry_ = std::move(next);
@@ -1888,6 +1888,10 @@ void server::register_resource(const std::string& path, std::shared_ptr<resource
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
         method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
+
+    lock.unlock();
+    publish("notifications/resources/list_changed", nullptr,
+            [](const subscription& sub) { return sub.resources_changed; });
 }
 
 void server::register_resource_template(
@@ -1905,7 +1909,7 @@ void server::register_resource_template(
         throw std::invalid_argument(template_error);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->resource_templates.push_back(
         {uri_template, name, mime_type, description, std::move(handler)});
@@ -1920,6 +1924,10 @@ void server::register_resource_template(
     if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
         method_handlers_["resources/templates/list"] = make_resources_templates_list_handler();
     }
+
+    lock.unlock();
+    publish("notifications/resources/list_changed", nullptr,
+            [](const subscription& sub) { return sub.resources_changed; });
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
@@ -1935,7 +1943,7 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
         throw std::invalid_argument("tool '" + tool.name + "': " + schema_error);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->tools[tool.name] = std::make_pair(tool, std::move(handler));
     if (mirrored.empty()) {
@@ -2064,6 +2072,10 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
             return tool_result;
         };
     }
+
+    lock.unlock();
+    publish("notifications/tools/list_changed", nullptr,
+            [](const subscription& sub) { return sub.tools_changed; });
 }
 
 void server::register_prompt(const prompt& prompt, prompt_handler handler) {
@@ -2071,7 +2083,7 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
 }
 
 void server::register_prompt(const prompt& prompt, context_prompt_handler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto next = std::make_shared<registry>(*registry_);
     next->prompts[prompt.name] = std::make_pair(prompt, std::move(handler));
     registry_ = std::move(next);
@@ -2125,6 +2137,10 @@ void server::register_prompt(const prompt& prompt, context_prompt_handler handle
             return result;
         };
     }
+
+    lock.unlock();
+    publish("notifications/prompts/list_changed", nullptr,
+            [](const subscription& sub) { return sub.prompts_changed; });
 }
 
 void server::register_session_cleanup(const std::string& key, session_cleanup_handler handler) {
@@ -3774,18 +3790,65 @@ void server::close_subscription(const std::shared_ptr<subscription>& sub) {
 void server::end_all_subscriptions() {
     std::lock_guard<std::mutex> lock(subscriptions_mutex_);
     for (const auto& sub : subscriptions_) {
+        // Events not yet written are dropped, so a slow reader cannot
+        // stretch the shutdown, also on a stream a full queue already ended.
+        // The acknowledgment stays: nothing may precede it, the result
+        // included.
+        const size_t kept = sub->ack_unsent ? 1 : 0;
         if (!sub->ending) {
-            // Events not yet written are dropped, so a slow reader cannot
-            // stretch the shutdown. The acknowledgment stays: nothing may
-            // precede it, the result included.
-            sub->queue.erase(sub->queue.begin() + (sub->ack_unsent ? 1 : 0),
-                             sub->queue.end());
-            sub->queue.insert(sub->queue.end(), sub->final_messages.begin(),
-                              sub->final_messages.end());
-            sub->ending = true;
+            sub->queue.erase(sub->queue.begin() + kept, sub->queue.end());
+            end_subscription(*sub);
+        } else if (sub->queue.size() > kept + sub->final_messages.size()) {
+            sub->queue.erase(sub->queue.begin() + kept,
+                             sub->queue.end() - sub->final_messages.size());
         }
         sub->cv.notify_all();
     }
+}
+
+void server::end_subscription(subscription& sub) {
+    sub.queue.insert(sub.queue.end(), sub.final_messages.begin(),
+                     sub.final_messages.end());
+    sub.ending = true;
+}
+
+void server::publish(const char* method, const std::string* uri,
+                     const std::function<bool(const subscription&)>& wanted) {
+    size_t overflowed = 0;
+    {
+        std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+        for (const auto& sub : subscriptions_) {
+            if (sub->ending || !wanted(*sub)) {
+                continue;
+            }
+            if (max_subscription_queue_ > 0 &&
+                sub->queue.size() >= max_subscription_queue_) {
+                // What is queued still goes out, then the final result: the
+                // client learns it has to listen again and re-read.
+                end_subscription(*sub);
+                ++overflowed;
+            } else {
+                json params = {{"_meta", {{kMetaSubscriptionId, sub->id}}}};
+                if (uri != nullptr) {
+                    params["uri"] = *uri;
+                }
+                sub->queue.push_back(wire(
+                    {{"jsonrpc", "2.0"}, {"method", method}, {"params", params}}));
+            }
+            sub->cv.notify_all();
+        }
+    }
+    if (overflowed > 0) {
+        LOG_WARNING("Ending ", overflowed, " subscription(s): more than ",
+                    max_subscription_queue_, " messages waiting");
+    }
+}
+
+void server::notify_resource_updated(const std::string& uri) {
+    publish("notifications/resources/updated", &uri,
+            [&uri](const subscription& sub) {
+                return sub.resource_uris.count(uri) != 0;
+            });
 }
 
 void server::dispatch_listen(const request& req, const std::string& principal,

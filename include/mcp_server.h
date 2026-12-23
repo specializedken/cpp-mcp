@@ -944,6 +944,20 @@ public:
     void register_prompt(const prompt& prompt, context_prompt_handler handler);
 
     /**
+     * @brief Tell listening clients that a resource changed
+     *
+     * Sends notifications/resources/updated to every subscriptions/listen
+     * stream that subscribed to exactly this URI. Safe from any thread, a
+     * handler included: it only queues and never waits for a client. Legacy
+     * sessions get nothing from it.
+     *
+     * The list_changed notifications need no call: the register_* functions
+     * send them.
+     * @param uri The URI, spelled as the client subscribed to it
+     */
+    void notify_resource_updated(const std::string& uri);
+
+    /**
      * @brief Register a session cleanup handler
      * @param key Identifies the registrant, so re-registering replaces rather
      *            than accumulates
@@ -1404,6 +1418,12 @@ private:
                                      const std::string& principal);
     // Forget a subscription whose stream is gone.
     void close_subscription(const std::shared_ptr<subscription>& sub);
+    // Queue a notification on every subscription that wants it. A full
+    // queue ends that subscription. uri is added to the params when set.
+    void publish(const char* method, const std::string* uri,
+                 const std::function<bool(const subscription&)>& wanted);
+    // Queue the closing messages. Caller holds subscriptions_mutex_.
+    static void end_subscription(subscription& sub);
     // Queue the closing messages of every subscription, for stop().
     void end_all_subscriptions();
 
