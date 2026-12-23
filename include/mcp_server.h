@@ -968,8 +968,9 @@ public:
      * @brief Register a resource template whose handler sees the request
      *
      * Same as the overload above, with the request context in place of the
-     * session id. A generic lambda or a std::bind expression matches both
-     * overloads and is ambiguous; spell the parameter types.
+     * session id. A generic lambda, or a std::bind expression that ignores
+     * the third argument, matches both overloads and is ambiguous; use a
+     * lambda that spells the parameter types.
      */
     void register_resource_template(
         const std::string& uri_template,

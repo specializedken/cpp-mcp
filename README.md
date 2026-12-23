@@ -693,8 +693,9 @@ log line.
 
 **Resources.** To read the answers, register the template with a handler taking
 a `request_context`, or override `resource::read_for_request`. Because
-`register_resource_template` now has two overloads, a generic lambda or a
-`std::bind` expression passed to it is ambiguous: spell the parameter types.
+`register_resource_template` now has two overloads, a generic lambda passed to
+it is ambiguous, and so is a `std::bind` expression that ignores the third
+argument: use a lambda that spells the parameter types.
 
 **Older clients.** A legacy request cannot be asked: a tool returns an
 `isError` result and the other methods a `-32603` error, both saying that the
