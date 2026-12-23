@@ -97,6 +97,17 @@ struct request_context {
     // _meta carries it. send_log filters by it instead of the session level,
     // and sends nothing for a modern request without it.
     std::optional<std::string> request_log_level;
+    // The client's answers to an earlier input_required, keyed as the handler
+    // asked; empty when the request carries none. They are client input and
+    // prove nothing: any request may carry any answers, asked for or not. A
+    // handler that needs to know what it asked puts that in the state.
+    json input_responses = json::object();
+    // The state the handler passed to input_required, verified; null when the
+    // request carries none.
+    json request_state;
+    // True when the request carries inputResponses or requestState. The client
+    // decides that, so it proves nothing either.
+    bool is_retry = false;
 
     // True when the request belongs to a legacy session. A modern request
     // never does, even though session_id carries the transport's key for it
@@ -1625,8 +1636,22 @@ private:
     // The finisher every modern result passes through: adds the resultType
     // default, merges the server info into _meta without clobbering anything
     // a handler put there, and adds the cache hints on the cacheable
-    // methods. Legacy results never come through here.
-    json finish_modern_result(const std::string& method, json result) const;
+    // methods: none on input_required, and on a retried request, whose result
+    // depends on the client's answers, only ones that forbid caching it.
+    // Legacy results never come through here.
+    json finish_modern_result(const std::string& method, json result,
+                              bool retry = false) const;
+
+    // Before the handler of a request that may ask for input: checks what a
+    // retried request carries and fills the context with it. Throws
+    // mcp_exception(invalid_params).
+    void accept_retry(const json& params, request_context& ctx) const;
+
+    // The input_required result for what a handler threw. Throws
+    // mcp_exception when it cannot or must not be sent.
+    json make_input_required_result(const input_required& asked,
+                                    const request& req,
+                                    const request_context& ctx) const;
 
     // The disconnect twin of notifications/cancelled: marks a request
     // cancelled, but only while it is still in flight. A streamed reply

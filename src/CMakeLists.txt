@@ -4,6 +4,8 @@ add_library(${TARGET} STATIC
     ../include/mcp_client.h
     mcp_message.cpp
     ../include/mcp_message.h
+    mcp_mrtr.cpp
+    mcp_mrtr.h
     mcp_resource.cpp
     ../include/mcp_resource.h
     mcp_server.cpp

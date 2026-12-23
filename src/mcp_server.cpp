@@ -7,6 +7,7 @@
  */
 
 #include "mcp_server.h"
+#include "mcp_mrtr.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -2077,6 +2078,14 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
             json tool_result = {{"isError", false}};
             try {
                 tool_result["content"] = it->second.second(tool_args, ctx);
+            } catch (const input_required&) {
+                // Only the modern dispatch can answer this.
+                if (ctx.modern_request) {
+                    throw;
+                }
+                LOG_ERROR("Tool ", log_safe(tool_name),
+                          " asked for input on a legacy request");
+                return tool_error(detail::kInputUnsupportedMessage);
             } catch (const mcp_exception& e) {
                 tool_result["isError"] = true;
                 tool_result["content"] = json::array({
@@ -4748,6 +4757,12 @@ json server::process_request(const request& req,
             error_code::method_not_found,
             "Method not found: " + req.method
         ).to_json();
+    } catch (const input_required&) {
+        LOG_ERROR("Handler for ", log_safe(req.method),
+                  " asked for input on a legacy request");
+        return response::create_error(req.id, error_code::internal_error,
+                                      detail::kInputUnsupportedMessage)
+            .to_json();
     } catch (const mcp_exception& e) {
         // MCP exception. The payload rides along when the exception carries
         // one (the modern -32021/-32022 shapes); a null payload attaches
@@ -4893,13 +4908,38 @@ json server::serve_modern_request(const request& req, const json& meta,
 
     try {
         LOG_INFO("Calling modern method handler: ", log_safe(req.method));
-        json result = handler(
-            req.params,
-            make_modern_context(req, meta, session_id, remote_addr, principal));
+        request_context ctx =
+            make_modern_context(req, meta, session_id, remote_addr, principal);
+        const bool may_ask = detail::allows_input_required(req.method);
+        if (may_ask) {
+            accept_retry(req.params, ctx);
+        }
+        // A handler never sees the raw requestState, only the verified value.
+        std::optional<json> stripped;
+        if (may_ask && req.params.contains("requestState")) {
+            stripped = req.params;
+            stripped->erase("requestState");
+        }
+
+        json result;
+        try {
+            result = handler(stripped ? *stripped : req.params, ctx);
+            // Built by hand it would skip the capability check and the
+            // protection of the state.
+            if (result.is_object() && result.contains("resultType") &&
+                result["resultType"] == "input_required") {
+                throw mcp_exception(
+                    error_code::internal_error,
+                    "A handler returned resultType input_required; throw "
+                    "mcp::input_required instead");
+            }
+        } catch (const input_required& asked) {
+            result = make_input_required_result(asked, req, ctx);
+        }
         LOG_INFO("Modern method call successful: ", log_safe(req.method));
-        json reply =
-            response::create_success(req.id, finish_modern_result(req.method, result))
-                .to_json();
+        json reply = response::create_success(
+                         req.id, finish_modern_result(req.method, result, ctx.is_retry))
+                         .to_json();
         note_reply();
         return reply;
     } catch (const mcp_exception& e) {
@@ -4934,15 +4974,49 @@ json server::serve_modern_request(const request& req, const json& meta,
     }
 }
 
-json server::finish_modern_result(const std::string& method, json result) const {
+void server::accept_retry(const json& params, request_context& ctx) const {
+    detail::read_input_responses(params, ctx);
+    if (params.is_object() && params.contains("requestState")) {
+        LOG_WARNING("Refused requestState: no codec for it");
+        throw mcp_exception(error_code::invalid_params, detail::kInvalidStateMessage);
+    }
+}
+
+json server::make_input_required_result(const input_required& asked,
+                                        const request& req,
+                                        const request_context& ctx) const {
+    if (!detail::allows_input_required(req.method)) {
+        throw mcp_exception(error_code::internal_error,
+                            "input_required thrown for " + req.method +
+                                ", which cannot ask for input");
+    }
+    json result = {{"resultType", "input_required"}};
+    json requests =
+        detail::checked_input_requests(asked.input_requests(), ctx.client_capabilities);
+    if (!requests.empty()) {
+        result["inputRequests"] = std::move(requests);
+    }
+    if (!asked.state().is_null()) {
+        throw mcp_exception(error_code::internal_error,
+                            "input_required carries a state, which cannot be protected");
+    }
+    if (result.size() == 1) {
+        throw mcp_exception(error_code::internal_error,
+                            "input_required has neither input requests nor a state");
+    }
+    return result;
+}
+
+json server::finish_modern_result(const std::string& method, json result,
+                                  bool retry) const {
     // A result that is not an object carries nothing to annotate; handlers
     // return objects by contract, so this only keeps the finisher honest.
     if (!result.is_object()) {
         return result;
     }
 
-    // Every modern result states its completeness. A handler that already
-    // set resultType (input_required, once round trips exist) keeps its own.
+    // Every modern result states its completeness; an input_required result
+    // arrives here saying so already.
     if (!result.contains("resultType")) {
         result["resultType"] = "complete";
     }
@@ -4966,7 +5040,8 @@ json server::finish_modern_result(const std::string& method, json result) const 
         "server/discover", "tools/list", "prompts/list",
         "resources/list", "resources/templates/list", "resources/read"};
     if (std::find(cacheable_methods.begin(), cacheable_methods.end(), method)
-        == cacheable_methods.end()) {
+            == cacheable_methods.end() ||
+        result["resultType"] == "input_required") {
         return result;
     }
 
@@ -4986,6 +5061,12 @@ json server::finish_modern_result(const std::string& method, json result) const 
     }
     if (scope != "public" && scope != "private") {
         scope = "private";
+    }
+    // A retried request's result depends on the client's answers, which are
+    // no part of a cache key: it must not be cached, whatever anyone set.
+    if (retry) {
+        result["ttlMs"] = 0;
+        result["cacheScope"] = "private";
     }
     if (!result.contains("ttlMs")) {
         result["ttlMs"] = ttl_ms;
