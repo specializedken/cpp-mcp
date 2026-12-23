@@ -22,6 +22,8 @@
 
 namespace mcp {
 
+struct request_context;
+
 /**
  * @class resource
  * @brief Base class for MCP resources
@@ -56,6 +58,21 @@ public:
      * @return The URI as string
      */
     virtual std::string get_uri() const = 0;
+
+    /**
+     * @brief What resources/read calls
+     *
+     * Override it to see the request being served (the caller, and on a
+     * 2026-07-28 request the answers to an input_required); the default
+     * calls read(). Include mcp_server.h for request_context.
+     *
+     * @param ctx The request being served
+     * @return The resource content as JSON
+     */
+    virtual json read_for_request(const request_context& ctx) const {
+        (void)ctx;
+        return read();
+    }
 };
 
 /**

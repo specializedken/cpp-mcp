@@ -1775,7 +1775,7 @@ context_method_handler server::make_resources_read_handler() {
         auto it = reg->resources.find(uri);
         if (it != reg->resources.end()) {
             json contents = json::array();
-            contents.push_back(it->second->read());
+            contents.push_back(it->second->read_for_request(ctx));
             return json{{"contents", contents}};
         }
 
@@ -1783,7 +1783,7 @@ context_method_handler server::make_resources_read_handler() {
         for (const auto& tmpl : reg->resource_templates) {
             std::map<std::string, std::string> uri_params;
             if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
-                json result = tmpl.handler(uri, uri_params, ctx.session_id);
+                json result = tmpl.handler(uri, uri_params, ctx);
                 json contents = json::array();
                 contents.push_back(result);
                 return json{{"contents", contents}};
@@ -1905,6 +1905,25 @@ void server::register_resource_template(
     const std::string& mime_type,
     const std::string& description,
     resource_template_handler handler)
+{
+    // Adapted onto the context form, so one list holds both kinds.
+    register_resource_template(
+        uri_template, name, mime_type, description,
+        context_resource_template_handler(
+            [handler = std::move(handler)](
+                const std::string& uri,
+                const std::map<std::string, std::string>& uri_params,
+                const request_context& ctx) -> json {
+                return handler(uri, uri_params, ctx.session_id);
+            }));
+}
+
+void server::register_resource_template(
+    const std::string& uri_template,
+    const std::string& name,
+    const std::string& mime_type,
+    const std::string& description,
+    context_resource_template_handler handler)
 {
     // Refuse a template the matcher cannot parse unambiguously before it is
     // stored: a template that can never match (or match oddly) is a mistake

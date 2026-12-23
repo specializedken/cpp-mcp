@@ -110,6 +110,12 @@ struct request_context {
 using context_method_handler = std::function<json(const json&, const request_context&)>;
 using context_tool_handler = context_method_handler;
 using context_prompt_handler = context_method_handler;
+// A resource template handler that sees the request: the URI, the values the
+// template captured from it, and the request context.
+using context_resource_template_handler = std::function<json(
+    const std::string& uri,
+    const std::map<std::string, std::string>& uri_params,
+    const request_context& ctx)>;
 
 // Legacy (params, session_id) signatures. Still accepted everywhere; they are
 // adapted onto the context form at registration.
@@ -927,6 +933,20 @@ public:
         resource_template_handler handler);
 
     /**
+     * @brief Register a resource template whose handler sees the request
+     *
+     * Same as the overload above, with the request context in place of the
+     * session id. A generic lambda or a std::bind expression matches both
+     * overloads and is ambiguous; spell the parameter types.
+     */
+    void register_resource_template(
+        const std::string& uri_template,
+        const std::string& name,
+        const std::string& mime_type,
+        const std::string& description,
+        context_resource_template_handler handler);
+
+    /**
      * @brief Register a tool
      * @param tool The tool to register
      * @param handler The function to call when the tool is invoked
@@ -1176,7 +1196,7 @@ private:
         std::string name;
         std::string mime_type;
         std::string description;
-        resource_template_handler handler;
+        context_resource_template_handler handler;
     };
 
     // The whole registration state in one immutable value: everything the
