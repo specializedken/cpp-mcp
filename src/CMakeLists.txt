@@ -11,6 +11,19 @@ add_library(${TARGET} STATIC
     mcp_resource.cpp
     ../include/mcp_resource.h
     mcp_server.cpp
+    mcp_server_dispatch.cpp
+    mcp_server_http.cpp
+    mcp_server_http_access.cpp
+    mcp_server_internal.cpp
+    mcp_server_internal.h
+    mcp_server_legacy_sse.cpp
+    mcp_server_messaging.cpp
+    mcp_server_mirrored_headers.cpp
+    mcp_server_registry.cpp
+    mcp_server_schema.cpp
+    mcp_server_sessions.cpp
+    mcp_server_stdio.cpp
+    mcp_server_subscriptions.cpp
     ../include/mcp_server.h
     mcp_tool.cpp
     ../include/mcp_tool.h
