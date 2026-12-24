@@ -323,6 +323,10 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
         }
     }
 
+    // Keeps the session from expiring until this request is done, including a
+    // streamed call that outlives this function.
+    std::shared_ptr<void> busy;
+
     // Validate session for non-initialize requests
     if (!is_initialize) {
         if (session_id.empty()) {
@@ -330,7 +334,6 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
                               error_code::invalid_request, "Missing Mcp-Session-Id header");
             return;
         }
-        std::shared_ptr<event_dispatcher> dispatcher;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto dispatcher_it = session_dispatchers_.find(session_id);
@@ -342,7 +345,7 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
                                   error_code::invalid_request, "Session not found");
                 return;
             }
-            dispatcher = dispatcher_it->second;
+            busy = event_dispatcher::keep_active(dispatcher_it->second);
         }
         // Auth and binding passed: only now does the request count as activity.
         touch_session(session_id, req.remote_addr);
@@ -355,7 +358,6 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
                 "application/json");
             return;
         }
-        dispatcher->update_activity();
     }
 
     // JSON-RPC responses sent by clients are accepted and ignored.
@@ -408,6 +410,8 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
                 return;
             }
             session_dispatchers_[session_id] = session_dispatcher;
+            // A slow session-open hook must not expire the new session.
+            busy = event_dispatcher::keep_active(session_dispatcher);
             // Bind the session to the credentials that created it.
             session_bindings_[session_id] = session_binding{authorization.binding_key,
                                                             authorization.result.principal};
@@ -447,7 +451,7 @@ void server::post_legacy(const httplib::Request& req, httplib::Response& res,
     // Every refusal happens before any byte of the stream starts.
     if (wants_streamed_reply(mcp_req, req.get_header_value("Accept"))) {
         dispatch_streamed_call(mcp_req, session_id, req.remote_addr, body, res, "",
-                               caller_of(authorization));
+                               caller_of(authorization), busy);
         return;
     }
 
@@ -798,7 +802,8 @@ void server::dispatch_streamed_call(const request& mcp_req,
                                     const json& body,
                                     httplib::Response& res,
                                     const std::string& principal,
-                                    const detail::state_caller& caller) {
+                                    const detail::state_caller& caller,
+                                    const std::shared_ptr<void>& busy) {
     // Cap first: a call over the cap is refused before any stream byte,
     // exactly like the inline path's 503. The worker takes the slot directly
     // and holds no guard on its stack: the pool task below owns the slot
@@ -855,7 +860,7 @@ void server::dispatch_streamed_call(const request& mcp_req,
 
     try {
         thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, principal,
-                              stream, token_key, id_key, slot_held, caller] {
+                              stream, token_key, id_key, slot_held, caller, busy] {
             // The worker admitted this call and handed the slot over: the
             // guard gives it back on every exit path below.
             std::optional<call_slot_guard> call_slot;

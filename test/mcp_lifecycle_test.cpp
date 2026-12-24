@@ -1,6 +1,7 @@
 #include "mcp_server.h"
 #include "mcp_sse_client.h"
 #include "server_test_access.h"
+#include <algorithm>
 #include <fstream>
 #include <gtest/gtest.h>
 #ifndef _WIN32
@@ -554,6 +555,230 @@ TEST_F(LifecycleTest, OpenGetStreamKeepsIdleSessionAlive) {
     get.wait();
     // With no stream the session is idle again, and it must still expire.
     EXPECT_EQ(std::future_status::ready, reaped_future.wait_for(std::chrono::seconds(5)));
+}
+
+// Session expiry against running requests. The timeout is 1 s. A handler blocks
+// until the test lets it go, and "a sweep ran after the call was overdue" is
+// observed through idle canary sessions rather than by sleeping.
+class SessionExpiryTest : public LifecycleTest {
+  protected:
+    void SetUp() override {
+        LifecycleTest::SetUp();
+        conf.session_timeout = 1;
+        conf.max_sessions = 8;
+        restart();
+    }
+    void TearDown() override {
+        open_gate(); // A failed assertion must not leave stop() waiting.
+        LifecycleTest::TearDown();
+    }
+    void restart() {
+        srv->stop();
+        srv = std::make_unique<server>(conf);
+        srv->register_session_cleanup("record", [this](const std::string &id) {
+            std::lock_guard<std::mutex> lock(cleanup_mutex);
+            cleaned.push_back(id);
+            cleanup_cv.notify_all();
+        });
+        srv->register_method("expiry/hold", [this](const json &, const std::string &) {
+            std::unique_lock<std::mutex> lock(cleanup_mutex);
+            ++entered;
+            cleanup_cv.notify_all();
+            cleanup_cv.wait_for(lock, std::chrono::seconds(30), [&] { return gate_open; });
+            return json{{"held", true}};
+        });
+        ASSERT_TRUE(srv->start(false));
+    }
+    void open_gate() {
+        std::lock_guard<std::mutex> lock(cleanup_mutex);
+        gate_open = true;
+        cleanup_cv.notify_all();
+    }
+    bool wait_entered(int count) {
+        std::unique_lock<std::mutex> lock(cleanup_mutex);
+        return cleanup_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&] { return entered >= count; });
+    }
+    bool was_cleaned(const std::string &sid) { // Caller holds cleanup_mutex.
+        return std::find(cleaned.begin(), cleaned.end(), sid) != cleaned.end();
+    }
+    bool cleaned_now(const std::string &sid) {
+        std::lock_guard<std::mutex> lock(cleanup_mutex);
+        return was_cleaned(sid);
+    }
+    bool wait_cleaned(const std::string &sid) {
+        std::unique_lock<std::mutex> lock(cleanup_mutex);
+        return cleanup_cv.wait_for(lock, std::chrono::seconds(8),
+                                   [&] { return was_cleaned(sid); });
+    }
+    // Two idle sessions one after the other: the sweep that took the first has
+    // finished by the time the second goes, and anything idle since before this
+    // call was overdue in it.
+    void outlast_timeout() {
+        for (int i = 0; i < 2; ++i) {
+            auto res = initialize();
+            ASSERT_TRUE(res);
+            ASSERT_TRUE(res->has_header("Mcp-Session-Id"));
+            ASSERT_TRUE(wait_cleaned(res->get_header_value("Mcp-Session-Id")));
+        }
+    }
+    int ping_status(const std::string &sid) {
+        auto res = cli->Post("/mcp", {{"Mcp-Session-Id", sid}}, rpc_request("ping").dump(),
+                             "application/json");
+        return res ? res->status : 0;
+    }
+    std::future<httplib::Result> post_streamed(const std::string &sid) {
+        const auto body =
+            rpc_request("expiry/hold", {{"_meta", {{"progressToken", sid}}}}, 7);
+        return std::async(std::launch::async, [this, sid, body] {
+            httplib::Client client(conf.host, conf.port);
+            client.set_read_timeout(30);
+            return client.Post("/mcp",
+                               {{"Mcp-Session-Id", sid},
+                                {"Accept", "application/json, text/event-stream"}},
+                               body.dump(), "application/json");
+        });
+    }
+    static void expect_held_reply(std::future<httplib::Result> &call) {
+        ASSERT_EQ(std::future_status::ready, call.wait_for(std::chrono::seconds(5)));
+        auto res = call.get();
+        ASSERT_TRUE(res);
+        EXPECT_EQ(200, res->status);
+        EXPECT_NE(std::string::npos, res->body.find("\"held\":true")) << res->body;
+    }
+    int entered = 0;      // guarded by cleanup_mutex
+    bool gate_open = false; // guarded by cleanup_mutex
+};
+
+TEST_F(SessionExpiryTest, RunningCallKeepsItsSession) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    auto call = post_async("/mcp", sid, rpc_request("expiry/hold"));
+    ASSERT_TRUE(wait_entered(1));
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    EXPECT_FALSE(cleaned_now(sid));
+    open_gate();
+    expect_held_reply(call);
+    EXPECT_EQ(200, ping_status(sid));
+}
+
+TEST_F(SessionExpiryTest, RunningStreamedCallKeepsItsSession) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    auto call = post_streamed(sid);
+    ASSERT_TRUE(wait_entered(1));
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    EXPECT_FALSE(cleaned_now(sid));
+    open_gate();
+    expect_held_reply(call);
+    EXPECT_EQ(200, ping_status(sid));
+}
+
+TEST_F(SessionExpiryTest, CallQueuedForAPoolThreadKeepsItsSession) {
+    conf.threadpool_size = 1;
+    restart();
+    const auto running = initialized_session();
+    const auto queued = initialized_session();
+    ASSERT_FALSE(running.empty());
+    ASSERT_FALSE(queued.empty());
+    auto first = post_streamed(running);
+    ASSERT_TRUE(wait_entered(1));
+    auto second = post_streamed(queued);
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    EXPECT_FALSE(cleaned_now(queued));
+    open_gate();
+    expect_held_reply(first);
+    expect_held_reply(second);
+    EXPECT_EQ(200, ping_status(queued));
+}
+
+// An open legacy SSE stream refreshes the activity time by itself, so the
+// session here has none: what a stream stuck in a write looks like.
+TEST_F(SessionExpiryTest, RunningLegacyMessageCallKeepsItsSession) {
+    const std::string sid = "streamless";
+    server_test_access::insert_test_dispatcher(*srv, sid);
+    auto dispatcher = server_test_access::dispatcher(*srv, sid);
+    const auto path = "/message?session_id=" + sid;
+    const auto post = [&](const json &body) {
+        auto res = cli->Post(path, body.dump(), "application/json");
+        return res ? res->status : 0;
+    };
+    const auto reaches = [&](size_t events) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (dispatcher->queue_size() < events) {
+            if (std::chrono::steady_clock::now() > give_up) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+    ASSERT_EQ(202, post(initialize_request()));
+    ASSERT_TRUE(reaches(1));
+    ASSERT_EQ(202,
+              post(rpc_request("notifications/initialized", json::object(), nullptr)));
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (srv->get_active_sessions().empty() && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(202, post(rpc_request("expiry/hold", json::object(), 2)));
+    ASSERT_TRUE(wait_entered(1));
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    EXPECT_FALSE(cleaned_now(sid));
+    open_gate();
+    ASSERT_TRUE(reaches(2)); // The reply.
+    EXPECT_EQ(202, post(rpc_request("ping", json::object(), 3)));
+    EXPECT_TRUE(reaches(3));
+    EXPECT_TRUE(wait_cleaned(sid)); // Idle again, it expires.
+}
+
+TEST_F(SessionExpiryTest, SlowSessionOpenHookKeepsTheNewSession) {
+    srv->register_session_open("slow", [this](const std::string &) {
+        std::unique_lock<std::mutex> lock(cleanup_mutex);
+        if (entered++ > 0) return; // The canaries initialize normally.
+        cleanup_cv.notify_all();
+        cleanup_cv.wait_for(lock, std::chrono::seconds(30), [&] { return gate_open; });
+    });
+    auto call = std::async(std::launch::async, [this] {
+        httplib::Client client(conf.host, conf.port);
+        client.set_read_timeout(30);
+        return client.Post("/mcp", initialize_request().dump(), "application/json");
+    });
+    ASSERT_TRUE(wait_entered(1));
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    open_gate();
+    auto res = call.get();
+    ASSERT_TRUE(res);
+    ASSERT_TRUE(res->has_header("Mcp-Session-Id"));
+    EXPECT_EQ(200, ping_status(res->get_header_value("Mcp-Session-Id")));
+}
+
+// The idle clock restarts when the call ends: the session neither goes at the
+// next sweep nor stays for good.
+TEST_F(SessionExpiryTest, SessionExpiresAFullTimeoutAfterItsCallEnds) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    auto call = post_async("/mcp", sid, rpc_request("expiry/hold"));
+    ASSERT_TRUE(wait_entered(1));
+    ASSERT_NO_FATAL_FAILURE(outlast_timeout());
+    const auto released = std::chrono::steady_clock::now();
+    open_gate();
+    expect_held_reply(call);
+    ASSERT_TRUE(wait_cleaned(sid));
+    EXPECT_GE(std::chrono::steady_clock::now() - released, std::chrono::seconds(1));
+    EXPECT_EQ(404, ping_status(sid));
+}
+
+TEST_F(SessionExpiryTest, DeleteDuringACallStillClosesTheSession) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    auto call = post_async("/mcp", sid, rpc_request("expiry/hold"));
+    ASSERT_TRUE(wait_entered(1));
+    auto deleted = cli->Delete("/mcp", {{"Mcp-Session-Id", sid}});
+    ASSERT_TRUE(deleted);
+    EXPECT_EQ(200, deleted->status);
+    EXPECT_TRUE(cleaned_now(sid));
+    EXPECT_EQ(404, ping_status(sid));
+    open_gate();
+    expect_held_reply(call);
 }
 
 // Cancellations are kept only for running requests, and only while they run,

@@ -205,7 +205,6 @@ void server::stop_maintenance_thread() {
 void server::check_inactive_sessions() {
     if (!running_ || session_timeout_ == 0) return;
 
-    const auto now = std::chrono::steady_clock::now();
     const auto timeout = std::chrono::seconds(session_timeout_);
     
     std::vector<std::string> sessions_to_close;
@@ -218,7 +217,7 @@ void server::check_inactive_sessions() {
             if (session_id == stdio_session_id_) {
                 continue;
             }
-            if (now - dispatcher->last_activity() > timeout) {
+            if (dispatcher->idle_longer_than(timeout)) {
                 // Exceeded idle time limit
                 sessions_to_close.push_back(session_id);
             }
@@ -227,9 +226,8 @@ void server::check_inactive_sessions() {
     
     // Close inactive sessions
     for (const auto& session_id : sessions_to_close) {
-        LOG_INFO("Closing inactive session: ", log_session(session_id));
-        
-        close_session(session_id);
+        // A request may have arrived since the scan: check again while closing.
+        close_session(session_id, true);
     }
 }
 
@@ -248,7 +246,7 @@ bool server::session_capacity_available() const {
     return used < max_sessions_;
 }
 
-void server::close_session(const std::string& session_id) {
+void server::close_session(const std::string& session_id, bool only_if_idle) {
     // Snapshot state under lock. Idempotent: second concurrent caller finds
     // nothing to clean up and returns silently. Thread ownership stays in
     // sse_threads_ so server::stop() can join on shutdown.
@@ -262,6 +260,15 @@ void server::close_session(const std::string& session_id) {
         if (dispatcher_it == session_dispatchers_.end()) {
             // Already cleaned up by another caller — nothing to do.
             return;
+        }
+        // Requests pin their session under mutex_, so none can slip in between
+        // this check and the removal below.
+        if (only_if_idle) {
+            if (!dispatcher_it->second->idle_longer_than(
+                    std::chrono::seconds(session_timeout_))) {
+                return;
+            }
+            LOG_INFO("Closing inactive session: ", log_session(session_id));
         }
 
         dispatcher_to_close = dispatcher_it->second;

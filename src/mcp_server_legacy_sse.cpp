@@ -227,6 +227,8 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     // Check if the session exists — and belongs to this caller. A mismatched
     // binding is answered exactly like an unknown session.
     std::shared_ptr<event_dispatcher> dispatcher;
+    // Keeps the session from expiring until the queued work below is done.
+    std::shared_ptr<void> busy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto disp_it = session_dispatchers_.find(session_id);
@@ -244,6 +246,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             return;
         }
         dispatcher = disp_it->second;
+        busy = event_dispatcher::keep_active(dispatcher);
     }
 
     // The request passed auth and binding: only now does it count as activity.
@@ -280,7 +283,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         // Process it asynchronously in the thread pool
         try {
             const std::string remote_addr = req.remote_addr;
-            thread_pool_.enqueue([this, mcp_req, session_id, remote_addr]() {
+            thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, busy]() {
                 server_thread_scope scope(this);
                 if (!running_) {
                     return; // Shutdown drops work that has not started.
@@ -304,7 +307,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     try {
         const std::string remote_addr = req.remote_addr;
         const detail::state_caller caller = caller_of(authorization);
-        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher, caller]() {
+        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher, caller, busy]() {
             server_thread_scope scope(this);
             // Shutdown drops work that has not started: its response can no
             // longer be delivered, and stop() would wait out its side effects.
