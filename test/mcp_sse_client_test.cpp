@@ -1,0 +1,177 @@
+/**
+ * @file mcp_sse_client_test.cpp
+ * @brief Regression tests for the legacy HTTP+SSE client.
+ */
+
+#include "mcp_sse_client.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace mcp;
+
+// Just enough of the legacy transport to see what the client sends and to
+// control what it gets back. Listens on an ephemeral port.
+class FakeSseServer {
+public:
+    FakeSseServer() {
+        server_.Get("/sse", [this](const httplib::Request& req, httplib::Response& res) {
+            std::shared_ptr<Stream> stream;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stream_requests_.push_back(req.headers);
+                if (refuse_streams_) {
+                    res.status = 503;
+                    return;
+                }
+                stream = std::make_shared<Stream>();
+                stream->id = static_cast<int>(streams_.size());
+                stream->events.push_back("event: endpoint\r\ndata: /message?session_id=" +
+                                         std::to_string(stream->id) + "\r\n\r\n");
+                streams_.push_back(stream);
+            }
+            res.set_chunked_content_provider(
+                "text/event-stream", [this, stream](size_t, httplib::DataSink& sink) {
+                    std::string event;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        changed_.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                            return stopping_ || !stream->events.empty();
+                        });
+                        if (stopping_) {
+                            return false;
+                        }
+                        // A comment when idle, so that a gone peer is noticed.
+                        event = ":\n\n";
+                        if (!stream->events.empty()) {
+                            event = stream->events.front();
+                            stream->events.pop_front();
+                        }
+                    }
+                    return sink.write(event.data(), event.size());
+                });
+        });
+
+        server_.Post("/message", [this](const httplib::Request& req, httplib::Response& res) {
+            const json message = json::parse(req.body);
+            const auto id = std::stoi(req.get_param_value("session_id"));
+            std::lock_guard<std::mutex> lock(mutex_);
+            posts_.push_back(req.headers);
+            res.status = 202;
+            if (!message.contains("id")) {
+                return;
+            }
+            if (message["method"] == "hang") {
+                ++hanging_;
+                changed_.notify_all();
+                return;
+            }
+            const json reply = {{"jsonrpc", "2.0"},
+                                {"id", message["id"]},
+                                {"result",
+                                 message["method"] == "initialize"
+                                     ? json{{"capabilities", json::object()}}
+                                     : json::object()}};
+            streams_[id]->events.push_back("event: message\r\ndata: " + reply.dump() +
+                                           "\r\n\r\n");
+            changed_.notify_all();
+        });
+
+        port_ = server_.bind_to_any_port("127.0.0.1");
+        thread_ = std::thread([this] { server_.listen_after_bind(); });
+        server_.wait_until_ready();
+    }
+
+    ~FakeSseServer() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            changed_.notify_all();
+        }
+        server_.stop();
+        thread_.join();
+    }
+
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+    void refuse_streams(bool refuse) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        refuse_streams_ = refuse;
+    }
+
+    std::vector<httplib::Headers> stream_requests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stream_requests_;
+    }
+
+    std::vector<httplib::Headers> posts() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return posts_;
+    }
+
+    // Wait until a "hang" request, which is never answered, has arrived.
+    bool wait_for_hanging_request() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5), [this] { return hanging_ > 0; });
+    }
+
+private:
+    struct Stream {
+        int id = 0;
+        std::deque<std::string> events;
+    };
+
+    httplib::Server server_;
+    std::thread thread_;
+    int port_ = 0;
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::vector<std::shared_ptr<Stream>> streams_;
+    std::vector<httplib::Headers> stream_requests_;
+    std::vector<httplib::Headers> posts_;
+    int hanging_ = 0;
+    bool refuse_streams_ = false;
+    bool stopping_ = false;
+};
+
+std::string header(const httplib::Headers& headers, const std::string& name) {
+    const auto it = headers.find(name);
+    return it == headers.end() ? std::string() : it->second;
+}
+
+TEST(SseClientRegression, AuthTokenAndCustomHeadersReachStreamAndPosts) {
+    FakeSseServer server;
+    sse_client client(server.url());
+    client.set_auth_token("secret");
+    client.set_header("X-Tenant", "a");
+    client.set_header("X-Trace", "b");
+
+    ASSERT_TRUE(client.initialize("test", "1"));
+    EXPECT_TRUE(client.ping());
+
+    auto requests = server.stream_requests();
+    const auto posts = server.posts();
+    ASSERT_EQ(1u, requests.size());
+    ASSERT_EQ(3u, posts.size()); // initialize, initialized, ping
+    requests.insert(requests.end(), posts.begin(), posts.end());
+    for (const auto& headers : requests) {
+        EXPECT_EQ("Bearer secret", header(headers, "Authorization"));
+        EXPECT_EQ("a", header(headers, "X-Tenant"));
+        EXPECT_EQ("b", header(headers, "X-Trace"));
+        EXPECT_EQ(1u, headers.count("Authorization"));
+    }
+}
+
+} // namespace

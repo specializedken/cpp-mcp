@@ -123,18 +123,20 @@ void sse_client::set_auth_token(const std::string& token) {
         std::lock_guard<std::mutex> lock(mutex_);
         auth_token_ = token;
     }
-    set_header("Authorization", "Bearer " + auth_token_);
+    set_header("Authorization", "Bearer " + token);
 }
 
 void sse_client::set_header(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> lock(mutex_);
     default_headers_[key] = value;
-    
+
+    // set_default_headers() replaces the whole set, so pass all of them.
+    const httplib::Headers headers(default_headers_.begin(), default_headers_.end());
     if (http_client_) {
-        http_client_->set_default_headers({{key, value}});
+        http_client_->set_default_headers(headers);
     }
     if (sse_client_) {
-        sse_client_->set_default_headers({{key, value}});
+        sse_client_->set_default_headers(headers);
     }
 }
 

@@ -33,6 +33,7 @@ set(TEST_SOURCES
     mcp_listen_stdio_test.cpp
     mcp_stdio_stall_test.cpp
     mcp_mrtr_test.cpp
+    mcp_sse_client_test.cpp
 )
 
 # Create test executable
