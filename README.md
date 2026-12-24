@@ -285,6 +285,7 @@ The secure defaults described below differ from earlier versions. If you upgrade
 - **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
 - **Long strings are refused where a `pattern` applies.** A tool argument longer than `MCP_MAX_PATTERN_LENGTH` (1024 bytes) that the input schema checks with `pattern` is now a validation error. Raise the limit at build time only as far as your thread stacks allow.
 - **Schemas that cannot be evaluated always refuse the call.** An unsupported keyword or an invalid schema used to count as a mismatch, so `not` accepted the value and `anyOf`/`oneOf` could pass on another branch. The call is now a tool error, even for an `anyOf` whose other branch matches. Unknown `type` names count as invalid.
+- **`HEAD` on `/mcp` and `/sse` gets 405.** It used to be handled as a `GET`: on `/sse` it held a session slot, and on `/mcp` it cut off the session's live stream.
 - **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
 - **Sessions are bound to the credentials that created them.** With an auth handler configured, a request that names a session must present matching credentials; requests with other credentials are answered exactly like requests for unknown sessions (404, or an accepted 202 for legacy pings). The simple boolean handler from `set_auth_handler()` binds the literal token string, so a refreshed token no longer authorizes the session it replaced; use `set_detailed_auth_handler()` and return `auth_result::allow(principal)` to bind sessions to a stable principal instead.
 - **A handler can no longer set `resultType: "input_required"` itself.** A 2026-07-28 request whose handler returns it is answered `-32603`; throw `mcp::input_required` instead (see [Asking the client for input](#asking-the-client-for-input-2026-07-28)).
@@ -766,6 +767,8 @@ mcp::json content = client.read_resource("app://status");
 // Ping
 bool alive = client.ping();
 ```
+
+`initialize()` may be called again, after a success or a failure: it closes the current connection, which makes calls still waiting on it throw, and opens a new one. `set_auth_token()` and `set_header()` apply to the event stream and to every POST. A change, like one made with `set_timeout()`, takes effect from the next request or connection. Requests and notifications from the server are ignored.
 
 ### Stdio Client
 
