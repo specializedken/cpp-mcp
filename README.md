@@ -1,19 +1,25 @@
 # MCP Protocol Framework
 
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io/specification/2025-11-25) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol, conforming to the **2025-11-25** protocol specification (also negotiates 2025-06-18 and 2025-03-26 with older clients).
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io/specification/2025-11-25) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol in C++17.
+
+The server implements the [**2026-07-28**](https://modelcontextprotocol.io/specification/2026-07-28/) revision and, side by side in the same process, **2025-11-25**, 2025-06-18 and 2025-03-26 for clients that start with `initialize` (see [Protocol Eras](#protocol-eras-and-serverdiscover)). The two client classes speak the older revisions only (see [Client Usage](#client-usage)).
 
 ## Core Features
 
 - **JSON-RPC 2.0 Communication**: Request/response communication based on JSON-RPC 2.0 standard
-- **Dual Transport**: Streamable HTTP (`POST/GET/DELETE /mcp`) by default, legacy HTTP+SSE on request (`enable_legacy_sse_transport`)
+- **Two Protocol Eras**: Stateless 2026-07-28 requests and `initialize`-based sessions, on the same endpoint or pipe
+- **Transports**: Streamable HTTP (`/mcp`), stdio (`start_stdio()`), and the deprecated HTTP+SSE on request (`enable_legacy_sse_transport`)
 - **Tools**: Register and call tools with fail-closed validation for common JSON Schema constraints
 - **Resources**: Static resources, file resources, and URI template-based dynamic resources
 - **Prompts**: Server-defined prompt templates with typed arguments
 - **Logging**: Structured log delivery to clients with per-session severity filtering
 - **Progress & Cancellation**: Progress notifications for long-running operations and request cancellation
+- **Streamed Replies**: Progress and log messages on the reply of the request they belong to
+- **Change Notifications**: `subscriptions/listen` for tool, prompt and resource changes (2026-07-28)
+- **Asking the Client for Input**: Elicitation, sampling and roots from inside a handler (2026-07-28)
 - **Session Management**: Configurable session limits, inactive session timeout, and SSE keepalive
 - **Public HTTP Hardening**: Bearer-token authorization hook, Origin and Host allowlisting, bounded request bodies, bounded queues, and sanitized error responses
-- **Pagination**: Cursor-based pagination for `tools/list`, `resources/list`, and `prompts/list`
+- **Pagination**: Cursor-based pagination for `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list`
 - **SSL/TLS**: Optional OpenSSL support for HTTPS servers and clients
 
 ## How to Build
@@ -58,20 +64,26 @@ add_subdirectory(external/cpp-mcp)
 target_link_libraries(my_app PRIVATE mcp)
 ```
 
+If you compile the sources with your own build system instead, add every `src/*.cpp` file and put `include/` and `common/` on the include path. The tuning macros have defaults in the headers, but a value you set must be the same for the library and the code that uses it.
+
 ## Components
 
 ### Server (`mcp_server.h`)
 
-The server supports two transports simultaneously:
+A server runs over HTTP (`start()`) or over stdio (`start_stdio()`), not both at once:
 
-- **Streamable HTTP** (2025-03-26 onward): `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
+- **Streamable HTTP, 2026-07-28**: `POST /mcp` only. Every request stands on its own: no `initialize`, no session. See [Modern Streamable HTTP](#modern-streamable-http-2026-07-28).
+- **Streamable HTTP, 2025-03-26 to 2025-11-25**: `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
+- **Stdio**: newline-delimited JSON-RPC over stdin and stdout, for hosts that launch the server. Both eras. See [Stdio transport](#stdio-transport).
 - **Legacy HTTP+SSE** (2024-11-05): `GET /sse` opens an SSE stream that delivers an endpoint URL, then `POST /message?session_id=...` for JSON-RPC messages. Off by default; set `enable_legacy_sse_transport = true` to serve it.
 
 ### Client (`mcp_sse_client.h`, `mcp_stdio_client.h`)
 
 Two client implementations:
-- **SSE Client**: Connects to HTTP+SSE servers
+- **SSE Client**: Connects to servers over the deprecated HTTP+SSE transport (2024-11-05)
 - **Stdio Client**: Launches a subprocess and communicates over stdin/stdout
+
+Both use the `initialize` handshake. There is no Streamable HTTP client and no 2026-07-28 client yet.
 
 ### Message Processing (`mcp_message.h`)
 
@@ -141,7 +153,7 @@ srv.set_capabilities({
     {"tools", {{"listChanged", true}}},
     {"resources", {{"subscribe", true}}},
     {"prompts", {{"listChanged", true}}},
-    {"logging", json::object()}
+    {"logging", mcp::json::object()}
 });
 ```
 
@@ -295,9 +307,9 @@ srv.register_tool(echo, [&srv](const mcp::json& args, const mcp::request_context
 ```
 
 Prefer this form for new code. MCP 2026-07-28 drops protocol-level sessions and
-moves the same facts into per-request `_meta`; handlers written against
-`request_context` will not need to change when that path is added, while
-`(params, session_id)` handlers stay supported as adapters.
+moves the same facts into per-request `_meta`, so a handler written against
+`request_context` serves both eras unchanged. `(params, session_id)` handlers
+stay supported as adapters.
 
 When a detailed auth handler is configured, the context also carries the
 session's `principal` — the identity reported at bind time — and it stays
@@ -341,15 +353,15 @@ Log levels follow syslog severity: `debug`, `info`, `notice`, `warning`, `error`
 For long-running tool handlers, report progress back to the client:
 
 ```cpp
-srv.register_tool(long_tool, [&srv](const mcp::json& args, const std::string& session_id) -> mcp::json {
-    auto token = args.value("_meta", mcp::json::object()).value("progressToken", mcp::json(nullptr));
+srv.register_tool(long_tool, [&srv](const mcp::json& args, const mcp::request_context& ctx) -> mcp::json {
+    const auto token = ctx.meta.value("progressToken", mcp::json());
 
     for (int i = 0; i < 100; i++) {
-        if (srv.is_cancelled(request_id, session_id)) {
+        if (srv.is_cancelled(ctx)) {
             return mcp::json::array({{{"type", "text"}, {"text", "Cancelled"}}});
         }
         if (!token.is_null()) {
-            srv.send_progress(session_id, token, i, 100, "Step " + std::to_string(i));
+            srv.send_progress(ctx, token, i, 100, "Step " + std::to_string(i));
         }
         // ... do work ...
     }
@@ -707,9 +719,11 @@ answers that are not part of a cache key.
 
 ### Server-to-Client Notifications
 
+These calls reach sessions, that is, clients that started with `initialize`. For 2026-07-28 clients see [`subscriptions/listen`](#subscriptionslisten-2026-07-28).
+
 ```cpp
-// Send to a specific session
-auto notif = mcp::request::create_notification("resource_updated", {{"uri", "app://status"}});
+// Send to a specific session ("notifications/" is added to the name)
+auto notif = mcp::request::create_notification("resources/updated", {{"uri", "app://status"}});
 srv.send_request(session_id, notif);
 
 // Broadcast to all initialized sessions
@@ -721,7 +735,11 @@ auto sessions = srv.get_active_sessions();
 
 ## Client Usage
 
+Both clients speak the revisions up to 2025-11-25, not 2026-07-28.
+
 ### SSE Client
+
+This client uses the deprecated HTTP+SSE transport. A cpp-mcp server serves it only with `conf.enable_legacy_sse_transport = true`.
 
 ```cpp
 mcp::sse_client client("http://localhost:8080");
@@ -760,6 +778,8 @@ openssl req -new -key server.key.pem -out server.csr.pem -subj "/CN=localhost"
 openssl x509 -req -in server.csr.pem -CA ca.cert.pem -CAkey ca.key.pem -CAcreateserial -out server.cert.pem -days 365 -sha256
 ```
 
+TLS needs a build with `-DMCP_SSL=ON`.
+
 ### HTTPS server
 
 ```cpp
@@ -786,7 +806,7 @@ cmake --build build
 cd build && ctest --verbose
 ```
 
-Tests run on CI via GitHub Actions on every push and PR (Ubuntu and macOS).
+CI (GitHub Actions, Ubuntu and macOS) runs the tests on pushes and pull requests to `main` and `dev`.
 
 ## Adopters
 
