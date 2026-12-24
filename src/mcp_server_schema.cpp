@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <regex>
 
 namespace mcp {
@@ -59,19 +60,93 @@ bool schema_type_matches(const std::string& type, const mcp::json& value) {
     return false;
 }
 
+// Refuses a keyword whose own value is unusable. This runs for every schema
+// object that is evaluated, before any of its keywords, so that neither the
+// type of the value nor an earlier mismatch can hide a bad one from "not".
+// Returns the compiled "pattern", if there is one.
+std::optional<std::regex> check_keyword_values(const mcp::json& schema,
+                                               const std::string& path) {
+    const auto require = [&](const char* keyword, bool (*valid)(const mcp::json&)) {
+        const auto found = schema.find(keyword);
+        if (found != schema.end() && !valid(*found)) {
+            throw validation_refused{path + " has invalid " + keyword + " schema"};
+        }
+    };
+
+    // A draft-4 boolean "exclusiveMinimum" is refused here too.
+    for (const char* keyword : {"minimum", "maximum", "exclusiveMinimum",
+                                "exclusiveMaximum"}) {
+        require(keyword, [](const mcp::json& v) { return v.is_number(); });
+    }
+    require("multipleOf", [](const mcp::json& v) {
+        return v.is_number() && v.get<double>() > 0;
+    });
+    // Size bounds are non-negative integers, and 3.0 is one.
+    for (const char* keyword : {"minLength", "maxLength", "minItems", "maxItems",
+                                "minProperties", "maxProperties"}) {
+        require(keyword, [](const mcp::json& v) {
+            const double bound = v.is_number() ? v.get<double>() : -1;
+            return bound >= 0 && std::trunc(bound) == bound;
+        });
+    }
+    require("uniqueItems", [](const mcp::json& v) { return v.is_boolean(); });
+    require("enum", [](const mcp::json& v) { return v.is_array() && !v.empty(); });
+    require("allOf", [](const mcp::json& v) { return v.is_array(); });
+    for (const char* keyword : {"anyOf", "oneOf"}) {
+        require(keyword, [](const mcp::json& v) { return v.is_array() && !v.empty(); });
+    }
+    require("type", [](const mcp::json& v) {
+        const auto is_name = [](const mcp::json& name) {
+            return name.is_string() &&
+                   is_schema_type_name(name.get_ref<const std::string&>());
+        };
+        return is_name(v) ||
+               (v.is_array() && !v.empty() && std::all_of(v.begin(), v.end(), is_name));
+    });
+    require("properties", [](const mcp::json& v) { return v.is_object(); });
+    require("additionalProperties", [](const mcp::json& v) {
+        return v.is_boolean() || v.is_object();
+    });
+
+    require("required", [](const mcp::json& v) { return v.is_array(); });
+    if (schema.contains("required")) {
+        for (const auto& required : schema["required"]) {
+            if (!required.is_string()) {
+                throw validation_refused{path + " has non-string required property"};
+            }
+        }
+    }
+
+    if (schema.contains("items")) {
+        const auto& items = schema["items"];
+        // draft-07 reads an array as one schema per position.
+        if (items.is_array()) {
+            throw validation_refused{path + " uses unsupported array-form 'items'"};
+        }
+        if (!items.is_boolean() && !items.is_object()) {
+            throw validation_refused{path + " has an invalid JSON Schema"};
+        }
+    }
+
+    if (!schema.contains("pattern")) {
+        return std::nullopt;
+    }
+    if (schema["pattern"].is_string()) {
+        try {
+            return std::regex(schema["pattern"].get_ref<const std::string&>());
+        } catch (const std::regex_error&) {
+        }
+    }
+    throw validation_refused{path + " has invalid pattern schema"};
+}
+
 bool validate_size_constraint(const mcp::json& schema, const char* keyword,
                               size_t actual, bool minimum, const std::string& path,
                               const char* failure, std::string& error) {
     if (!schema.contains(keyword)) {
         return true;
     }
-    // JSON Schema bounds are non-negative integers, and 3.0 is one. A bound
-    // that is not one fails closed rather than going silently unenforced.
-    const auto& bound = schema[keyword];
-    const double limit = bound.is_number() ? bound.get<double>() : -1;
-    if (limit < 0 || std::trunc(limit) != limit) {
-        throw validation_refused{path + " has invalid " + keyword + " schema"};
-    }
+    const double limit = schema[keyword].get<double>();
     const auto size = static_cast<double>(actual);
     if (minimum ? size < limit : size > limit) {
         error = path + failure;
@@ -85,9 +160,6 @@ bool validate_schema_combinators(const mcp::json& schema,
                                  const std::string& path,
                                  std::string& error) {
     if (schema.contains("allOf")) {
-        if (!schema["allOf"].is_array()) {
-            throw validation_refused{path + " has invalid allOf schema"};
-        }
         for (const auto& subschema : schema["allOf"]) {
             if (!validate_schema_type(subschema, value, path, error)) {
                 return false;
@@ -96,9 +168,6 @@ bool validate_schema_combinators(const mcp::json& schema,
     }
 
     if (schema.contains("anyOf")) {
-        if (!schema["anyOf"].is_array() || schema["anyOf"].empty()) {
-            throw validation_refused{path + " has invalid anyOf schema"};
-        }
         bool matched = false;
         // Every branch is checked, even after a match, so that one which
         // cannot be evaluated is refused wherever it sits in the list.
@@ -115,9 +184,6 @@ bool validate_schema_combinators(const mcp::json& schema,
     }
 
     if (schema.contains("oneOf")) {
-        if (!schema["oneOf"].is_array() || schema["oneOf"].empty()) {
-            throw validation_refused{path + " has invalid oneOf schema"};
-        }
         size_t matches = 0;
         for (const auto& subschema : schema["oneOf"]) {
             std::string ignored;
@@ -158,16 +224,7 @@ bool validate_object_schema(const mcp::json& schema,
         return false;
     }
 
-    if (schema.contains("required") && !schema["required"].is_array()) {
-        throw validation_refused{path + " has invalid required schema"};
-    }
     if (schema.contains("required")) {
-        // The whole list first: a missing property must not hide a bad entry.
-        for (const auto& required : schema["required"]) {
-            if (!required.is_string()) {
-                throw validation_refused{path + " has non-string required property"};
-            }
-        }
         for (const auto& required : schema["required"]) {
             const auto key = required.get<std::string>();
             if (!value.contains(key)) {
@@ -177,9 +234,6 @@ bool validate_object_schema(const mcp::json& schema,
         }
     }
 
-    if (schema.contains("properties") && !schema["properties"].is_object()) {
-        throw validation_refused{path + " has invalid properties schema"};
-    }
     if (schema.contains("properties")) {
         const auto& properties = schema["properties"];
         for (const auto& [key, property_schema] : properties.items()) {
@@ -194,9 +248,6 @@ bool validate_object_schema(const mcp::json& schema,
 
     if (schema.contains("additionalProperties")) {
         const auto& additional = schema["additionalProperties"];
-        if (!additional.is_boolean() && !additional.is_object()) {
-            throw validation_refused{path + " has invalid additionalProperties schema"};
-        }
         for (const auto& [key, item] : value.items()) {
             const bool declared = schema.contains("properties") &&
                                   schema["properties"].contains(key);
@@ -244,14 +295,13 @@ bool validate_schema_type(const mcp::json& schema,
         }
     }
 
+    const auto pattern = check_keyword_values(schema, path);
+
     if (schema.contains("const") && value != schema["const"]) {
         error = path + " must equal the schema's const value";
         return false;
     }
     if (schema.contains("enum")) {
-        if (!schema["enum"].is_array() || schema["enum"].empty()) {
-            throw validation_refused{path + " has invalid enum schema"};
-        }
         bool matched = false;
         for (const auto& candidate : schema["enum"]) {
             if (candidate == value) {
@@ -270,31 +320,16 @@ bool validate_schema_type(const mcp::json& schema,
     }
 
     if (schema.contains("type")) {
-        bool matched = false;
-        if (schema["type"].is_string()) {
-            const auto expected_type = schema["type"].get<std::string>();
-            if (!is_schema_type_name(expected_type)) {
-                throw validation_refused{path + " has invalid type schema"};
-            }
-            matched = schema_type_matches(expected_type, value);
-            if (!matched) {
+        const auto& type = schema["type"];
+        if (type.is_string()) {
+            const auto expected_type = type.get<std::string>();
+            if (!schema_type_matches(expected_type, value)) {
                 error = path + " must be of type '" + expected_type + "'";
                 return false;
             }
-        } else if (schema["type"].is_array() && !schema["type"].empty()) {
-            for (const auto& type : schema["type"]) {
-                if (!type.is_string() ||
-                    !is_schema_type_name(type.get_ref<const std::string&>())) {
-                    throw validation_refused{path + " has invalid type schema"};
-                }
-                if (schema_type_matches(type.get<std::string>(), value)) {
-                    matched = true;
-                }
-            }
-        } else {
-            throw validation_refused{path + " has invalid type schema"};
-        }
-        if (!matched) {
+        } else if (std::none_of(type.begin(), type.end(), [&](const mcp::json& name) {
+                       return schema_type_matches(name.get<std::string>(), value);
+                   })) {
             error = path + " has the wrong type";
             return false;
         }
@@ -310,9 +345,6 @@ bool validate_schema_type(const mcp::json& schema,
             !validate_size_constraint(schema, "maxItems", value.size(), false, path,
                                       " has too many items", error)) {
             return false;
-        }
-        if (schema.contains("uniqueItems") && !schema["uniqueItems"].is_boolean()) {
-            throw validation_refused{path + " has invalid uniqueItems schema"};
         }
         if (schema.value("uniqueItems", false)) {
             for (size_t i = 0; i < value.size(); ++i) {
@@ -344,10 +376,7 @@ bool validate_schema_type(const mcp::json& schema,
                                       " is too long", error)) {
             return false;
         }
-        if (schema.contains("pattern")) {
-            if (!schema["pattern"].is_string()) {
-                throw validation_refused{path + " has invalid pattern schema"};
-            }
+        if (pattern) {
             // libstdc++ matches recursively, so a long enough input overflows
             // the stack. Refuse it before std::regex sees it.
             if (string_value.size() > MCP_MAX_PATTERN_LENGTH) {
@@ -356,8 +385,7 @@ bool validate_schema_type(const mcp::json& schema,
                     std::to_string(MCP_MAX_PATTERN_LENGTH) + " bytes)"};
             }
             try {
-                const std::regex pattern(schema["pattern"].get<std::string>());
-                if (!std::regex_search(string_value, pattern)) {
+                if (!std::regex_search(string_value, *pattern)) {
                     error = path + " does not match the required pattern";
                     return false;
                 }
@@ -370,32 +398,28 @@ bool validate_schema_type(const mcp::json& schema,
 
     if (value.is_number()) {
         const double number = value.get<double>();
-        if (schema.contains("minimum") && schema["minimum"].is_number() &&
+        if (schema.contains("minimum") &&
             number < schema["minimum"].get<double>()) {
             error = path + " is below the minimum";
             return false;
         }
-        if (schema.contains("maximum") && schema["maximum"].is_number() &&
+        if (schema.contains("maximum") &&
             number > schema["maximum"].get<double>()) {
             error = path + " is above the maximum";
             return false;
         }
-        if (schema.contains("exclusiveMinimum") && schema["exclusiveMinimum"].is_number() &&
+        if (schema.contains("exclusiveMinimum") &&
             number <= schema["exclusiveMinimum"].get<double>()) {
             error = path + " must be greater than the exclusive minimum";
             return false;
         }
-        if (schema.contains("exclusiveMaximum") && schema["exclusiveMaximum"].is_number() &&
+        if (schema.contains("exclusiveMaximum") &&
             number >= schema["exclusiveMaximum"].get<double>()) {
             error = path + " must be less than the exclusive maximum";
             return false;
         }
-        if (schema.contains("multipleOf") && schema["multipleOf"].is_number()) {
+        if (schema.contains("multipleOf")) {
             const double divisor = schema["multipleOf"].get<double>();
-            if (divisor <= 0.0) {
-                throw validation_refused{
-                    path + " must be a multiple of the configured value"};
-            }
             if (std::abs(std::remainder(number, divisor)) >
                 1e-9 * std::max(1.0, std::abs(number))) {
                 error = path + " must be a multiple of the configured value";

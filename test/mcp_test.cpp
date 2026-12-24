@@ -2534,6 +2534,46 @@ TEST_F(ServerTest, ToolCallRefusesStringTooLongForPatternMatching) {
     EXPECT_EQ(calls.load(), 2);
 }
 
+// One property of a tool's input schema, a value for it, and the text expected
+// in the refusal (empty when the call is expected to go through).
+struct schema_case {
+    std::string name;
+    json schema;
+    json value;
+    std::string refusal;
+};
+
+static void run_schema_cases(server& srv, httplib::Client& cli,
+                             const std::vector<schema_case>& cases) {
+    tool combined;
+    combined.name = "combined";
+    combined.description = "Schema cases";
+    combined.parameters_schema = {{"type", "object"}, {"properties", json::object()}};
+    for (const auto& c : cases) {
+        combined.parameters_schema["properties"][c.name] = c.schema;
+    }
+    srv.register_tool(combined, [](const json&, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", "ok"}}});
+    });
+
+    auto [sid, _] = mcp_initialize(cli);
+    int id = 100;
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
+                        {"params", {{"name", "combined"},
+                                    {"arguments", {{c.name, c.value}}}}}};
+        auto res = mcp_post(cli, "/mcp", request, sid);
+        ASSERT_EQ(res["_status"], 200);
+        const auto& result = res["_body"]["result"];
+        EXPECT_EQ(result["isError"].get<bool>(), !c.refusal.empty());
+        if (!c.refusal.empty()) {
+            const auto message = result["content"][0]["text"].get<std::string>();
+            EXPECT_NE(message.find(c.refusal), std::string::npos) << message;
+        }
+    }
+}
+
 // A schema that cannot be evaluated is not a mismatch: read as one, "not" turns
 // it into acceptance and "anyOf"/"oneOf" hide it behind another branch.
 TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
@@ -2549,12 +2589,6 @@ TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
         return json{{"anyOf", json::array({a, b})}};
     };
 
-    struct schema_case {
-        std::string name;
-        json schema;
-        json value;
-        std::string refusal;  // part of the error text; empty if accepted
-    };
     const std::string keyword = "unsupported JSON Schema keyword '$ref'";
     const std::string pattern = "has invalid pattern schema";
     const std::string type = "has invalid type schema";
@@ -2580,7 +2614,8 @@ TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
         {"not_one_of", negated({{"oneOf", 5}}), "x", "has invalid oneOf schema"},
         {"not_length", negated({{"minLength", -1}}), "x", "has invalid minLength schema"},
         {"not_pattern_kind", negated({{"pattern", 5}}), "x", pattern},
-        {"not_multiple", negated({{"multipleOf", 0}}), 3, "must be a multiple"},
+        {"not_multiple", negated({{"multipleOf", 0}}), 3,
+         "has invalid multipleOf schema"},
         {"not_required", negated({{"required", 5}}), json::object(),
          "has invalid required schema"},
         {"not_required_entry", negated({{"required", {"a", 5}}}), json::object(),
@@ -2600,33 +2635,54 @@ TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
         {"one_false", one_of(false, str), "x", ""},
     };
 
-    tool combined;
-    combined.name = "combined";
-    combined.description = "Combinator input";
-    combined.parameters_schema = {{"type", "object"}, {"properties", json::object()}};
-    for (const auto& c : cases) {
-        combined.parameters_schema["properties"][c.name] = c.schema;
-    }
-    srv_->register_tool(combined, [](const json&, const std::string&) -> json {
-        return json::array({{{"type", "text"}, {"text", "ok"}}});
-    });
+    run_schema_cases(*srv_, *cli_, cases);
+}
 
-    auto [sid, _] = mcp_initialize(*cli_);
-    int id = 100;
-    for (const auto& c : cases) {
-        SCOPED_TRACE(c.name);
-        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
-                        {"params", {{"name", "combined"},
-                                    {"arguments", {{c.name, c.value}}}}}};
-        auto res = mcp_post(*cli_, "/mcp", request, sid);
-        ASSERT_EQ(res["_status"], 200);
-        const auto& result = res["_body"]["result"];
-        EXPECT_EQ(result["isError"].get<bool>(), !c.refusal.empty());
-        if (!c.refusal.empty()) {
-            const auto message = result["content"][0]["text"].get<std::string>();
-            EXPECT_NE(message.find(c.refusal), std::string::npos) << message;
+// A keyword with an unusable value used to be skipped, or only noticed when the
+// value happened to have the type the keyword applies to.
+TEST_F(ServerTest, ToolCallRefusesUnusableKeywordValuesWhateverTheValue) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto bad = [&](const std::string& keyword, const json& setting,
+                   const json& value, std::string refusal = "") {
+        if (refusal.empty()) {
+            refusal = "has invalid " + keyword + " schema";
         }
+        const json schema = {{keyword, setting}};
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+        cases.push_back({"c" + std::to_string(n++), {{"not", schema}}, value, refusal});
+    };
+
+    for (const char* keyword : {"minimum", "maximum", "exclusiveMinimum",
+                                "exclusiveMaximum", "multipleOf"}) {
+        bad(keyword, "1", 5);
+        bad(keyword, nullptr, "not a number");
     }
+    // The draft-4 spelling.
+    bad("exclusiveMinimum", true, 5);
+    bad("multipleOf", -2, "x");
+    for (const char* keyword : {"minLength", "maxLength", "minItems", "maxItems",
+                                "minProperties", "maxProperties"}) {
+        bad(keyword, -1, 5);
+        bad(keyword, "1", nullptr);
+    }
+    bad("uniqueItems", 1, "x");
+    bad("required", 5, "x");
+    bad("properties", 5, "x");
+    bad("additionalProperties", 5, "x");
+    bad("pattern", "(", 5);
+    bad("items", 5, "x", "has an invalid JSON Schema");
+    // A mismatch elsewhere in the same schema must not get there first.
+    cases.push_back({"behind_const", {{"not", {{"const", 1}, {"type", 5}}}}, 2,
+                     "has invalid type schema"});
+
+    cases.push_back({"in_range", {{"minimum", 1}, {"maximum", 9},
+                                  {"exclusiveMinimum", 0}, {"exclusiveMaximum", 10},
+                                  {"multipleOf", 0.5}}, 2.5, ""});
+    cases.push_back({"other_type", {{"minimum", 1}, {"minLength", 3.0},
+                                    {"minItems", 1}}, true, ""});
+
+    run_schema_cases(*srv_, *cli_, cases);
 }
 
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
