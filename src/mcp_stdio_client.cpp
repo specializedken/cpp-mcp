@@ -28,6 +28,57 @@
 
 namespace mcp {
 
+namespace {
+
+#if !defined(_WIN32)
+
+// Creates a pipe whose ends are both close-on-exec, so that no other child of
+// the host inherits them, and both above the standard descriptors, so that the
+// dup2 calls in the child can never be handed their own target (possible when
+// the host runs with stdin or stdout closed).
+bool make_pipe(int (&fds)[2]) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    if (pipe2(fds, O_CLOEXEC) == -1) {
+        return false;
+    }
+#else
+    // No pipe2 (macOS): a fork on another thread between these calls can
+    // still inherit the descriptors.
+    if (pipe(fds) == -1) {
+        return false;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+    for (int& fd : fds) {
+        if (fd > STDERR_FILENO) {
+            continue;
+        }
+        const int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved == -1) {
+            const int error = errno;
+            close(fds[0]);
+            close(fds[1]);
+            errno = error;
+            return false;
+        }
+        close(fd);
+        fd = moved;
+    }
+    return true;
+}
+
+// Reports a failure in the forked child. Only async-signal-safe calls are
+// allowed there: the logger's mutex may have been held when the host forked.
+void child_error(const char* message) {
+    const ssize_t ignored = write(STDERR_FILENO, message, strlen(message));
+    static_cast<void>(ignored);
+}
+
+#endif
+
+} // namespace
+
 stdio_client::stdio_client(const std::string& command, const json& env_vars, const json& capabilities)
     : command_(command), capabilities_(capabilities), env_vars_(env_vars) {
     
@@ -330,13 +381,42 @@ bool stdio_client::start_server_process() {
     
 #else
     // POSIX implementation
+    // Everything the child needs is prepared here: after fork it should not
+    // allocate or take locks that another thread may have been holding.
+    std::vector<std::pair<std::string, std::string>> environment;
+    try {
+        for (const auto& [key, value] : env_vars_.items()) {
+            environment.emplace_back(key, convert_to_string(value));
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("Invalid environment variable: ", e.what());
+        return false;
+    }
+    
+    std::vector<std::string> args;
+    std::istringstream iss(command_);
+    std::string arg;
+    while (iss >> arg) {
+        args.push_back(arg);
+    }
+    if (args.empty()) {
+        LOG_ERROR("Server command is empty");
+        return false;
+    }
+    
+    std::vector<char*> c_args;
+    for (auto& a : args) {
+        c_args.push_back(const_cast<char*>(a.c_str()));
+    }
+    c_args.push_back(nullptr);
+    
     // Create pipes
-    if (pipe(stdin_pipe_) == -1) {
+    if (!make_pipe(stdin_pipe_)) {
         LOG_ERROR("Failed to create stdin pipe: ", strerror(errno));
         return false;
     }
     
-    if (pipe(stdout_pipe_) == -1) {
+    if (!make_pipe(stdout_pipe_)) {
         LOG_ERROR("Failed to create stdout pipe: ", strerror(errno));
         close(stdin_pipe_[0]);
         close(stdin_pipe_[1]);
@@ -356,61 +436,31 @@ bool stdio_client::start_server_process() {
     }
     
     if (process_id_ == 0) {
-        // Child process
+        // Child process. It leaves with _exit, which does not run the host's
+        // atexit handlers or flush its stdio buffers a second time.
         
         // Set environment variables
-        if (!env_vars_.empty()) {
-            for (const auto& [key, value] : env_vars_.items()) {
-                std::string env_var_value = convert_to_string(value);
-                if (setenv(key.c_str(), env_var_value.c_str(), 1) != 0) {
-                    LOG_ERROR("Failed to set environment variable: ", key);
-                }
+        for (const auto& [key, value] : environment) {
+            if (setenv(key.c_str(), value.c_str(), 1) != 0) {
+                child_error("Failed to set an environment variable\n");
             }
         }
         
-        // Close unnecessary pipe ends
-        close(stdin_pipe_[1]);  // Close write end
-        close(stdout_pipe_[0]); // Close read end
-        
-        // Redirect standard input/output
-        if (dup2(stdin_pipe_[0], STDIN_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdin: ", strerror(errno));
-            exit(EXIT_FAILURE);
+        // Redirect standard input/output. The original descriptors are
+        // close-on-exec; the duplicates made here are not.
+        if (dup2(stdin_pipe_[0], STDIN_FILENO) == -1 ||
+            dup2(stdout_pipe_[1], STDOUT_FILENO) == -1) {
+            child_error("Failed to redirect the standard streams\n");
+            _exit(EXIT_FAILURE);
         }
-        
-        if (dup2(stdout_pipe_[1], STDOUT_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdout: ", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        
-        // Close already redirected file descriptors
-        close(stdin_pipe_[0]);
-        close(stdout_pipe_[1]);
-        
-        // Set non-blocking mode
-        // int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        // fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-        
-        // Execute command
-        std::vector<std::string> args;
-        std::istringstream iss(command_);
-        std::string arg;
-        
-        while (iss >> arg) {
-            args.push_back(arg);
-        }
-        
-        std::vector<char*> c_args;
-        for (auto& a : args) {
-            c_args.push_back(const_cast<char*>(a.c_str()));
-        }
-        c_args.push_back(nullptr);
         
         execvp(c_args[0], c_args.data());
         
         // If execvp returns, it means an error occurred
-        LOG_ERROR("Failed to execute command: ", strerror(errno));
-        exit(EXIT_FAILURE);
+        child_error("Failed to execute command: ");
+        child_error(c_args[0]);
+        child_error("\n");
+        _exit(EXIT_FAILURE);
     }
     
     // Parent process
