@@ -500,7 +500,7 @@ TEST_F(ServerTest, RejectNullRequestId) {
 }
 
 TEST_F(ServerTest, RejectGetMissingSessionId) {
-    auto res = cli_->Get("/mcp", {{"Accept", "text/event-stream"}});
+    auto res = cli_->Get("/mcp", httplib::Headers{{"Accept", "text/event-stream"}});
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 400);
     auto body = json::parse(res->body);
@@ -510,7 +510,7 @@ TEST_F(ServerTest, RejectGetMissingSessionId) {
 }
 
 TEST_F(ServerTest, RejectGetInvalidSessionId) {
-    auto res = cli_->Get("/mcp", {{"Mcp-Session-Id", "nonexistent-session"},
+    auto res = cli_->Get("/mcp", httplib::Headers{{"Mcp-Session-Id", "nonexistent-session"},
                                   {"Accept", "text/event-stream"}});
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 404);
@@ -534,7 +534,7 @@ TEST_F(ServerTest, RejectGetUninitializedSession) {
     auto sid = init->get_header_value("Mcp-Session-Id");
     ASSERT_FALSE(sid.empty());
     // No notifications/initialized: the session exists but is not initialized.
-    auto res = cli_->Get("/mcp", {{"Mcp-Session-Id", sid},
+    auto res = cli_->Get("/mcp", httplib::Headers{{"Mcp-Session-Id", sid},
                                   {"Accept", "text/event-stream"}});
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 400);
@@ -556,7 +556,7 @@ TEST_F(ServerTest, RejectDeleteMissingSessionId) {
 }
 
 TEST_F(ServerTest, RejectDeleteInvalidSessionId) {
-    auto res = cli_->Delete("/mcp", {{"Mcp-Session-Id", "nonexistent-session"}});
+    auto res = cli_->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", "nonexistent-session"}});
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 404);
     ASSERT_FALSE(res->body.empty()) << "session errors need a JSON-RPC body";
@@ -1021,12 +1021,12 @@ TEST(SecureDefaults, AllowedHostsEntries) {
 }
 
 #ifndef _WIN32
-TEST(SecureDefaults, MissingHostHeaderRefusedWhenCheckActive) {
+// While the check is active a request without a Host header must not reach any
+// handler. Sent over a raw socket because the httplib client always adds one.
+static void expect_missing_host_refused(const std::string& version, const std::string& refusal) {
+    SCOPED_TRACE(version);
     GateServer s;
 
-    // HTTP/1.1 requires a Host header; while the check is active a request
-    // without one must not reach any handler. Sent over a raw socket because
-    // the httplib client always adds one.
     int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     ASSERT_GE(sock, 0) << "socket() failed";
     // Closed on every exit path, including the ASSERTs above and below.
@@ -1050,7 +1050,7 @@ TEST(SecureDefaults, MissingHostHeaderRefusedWhenCheckActive) {
     ASSERT_EQ(::connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
 
     const std::string request =
-        "GET /mcp HTTP/1.1\r\n"
+        "GET /mcp " + version + "\r\n"
         "Accept: application/json, text/event-stream\r\n"
         "\r\n";
     ASSERT_EQ(::send(sock, request.data(), request.size(), 0),
@@ -1064,11 +1064,17 @@ TEST(SecureDefaults, MissingHostHeaderRefusedWhenCheckActive) {
     }
     ASSERT_FALSE(response.empty()) << "no response (did recv time out?)";
 
-    EXPECT_NE(response.find(" 403 "), std::string::npos);
-    EXPECT_NE(response.find("Forbidden host"), std::string::npos);
+    EXPECT_NE(response.find(refusal), std::string::npos) << response;
     // The refusal ends the connection: httplib does not drain unread bodies,
     // so a keep-alive continuation could desynchronize the stream.
     EXPECT_NE(response.find("Connection: close"), std::string::npos);
+}
+
+TEST(SecureDefaults, MissingHostHeaderRefusedWhenCheckActive) {
+    // HTTP/1.1 requires the header, so httplib refuses such a request itself.
+    expect_missing_host_refused("HTTP/1.1", " 400 ");
+    // In HTTP/1.0 it is optional: this one is the gate's to refuse.
+    expect_missing_host_refused("HTTP/1.0", "Forbidden host");
 }
 #endif
 
@@ -1102,13 +1108,13 @@ TEST(SecureDefaults, StaticFilesGoThroughGate) {
     EXPECT_EQ(ok->body, "static file content");
 
     // A bad Origin is refused by the gate, not served.
-    auto bad_origin = s.cli->Get("/static/hello.txt", {{"Origin", "https://evil.example"}});
+    auto bad_origin = s.cli->Get("/static/hello.txt", httplib::Headers{{"Origin", "https://evil.example"}});
     ASSERT_TRUE(bad_origin);
     EXPECT_EQ(bad_origin->status, 403);
 
     // So is a bad Host.
     auto bad_host = s.cli->Get("/static/hello.txt",
-                               {{"Host", "evil.example:" + std::to_string(s.port)}});
+                               httplib::Headers{{"Host", "evil.example:" + std::to_string(s.port)}});
     ASSERT_TRUE(bad_host);
     EXPECT_EQ(bad_host->status, 403);
 }
@@ -1486,7 +1492,7 @@ TEST(SessionPrincipal, GetOnForeignSessionIsNotFound) {
     httplib::Client bob("127.0.0.1", s.port);
     bob.set_connection_timeout(2);
     bob.set_read_timeout(2);
-    auto res = bob.Get("/mcp", {{"Mcp-Session-Id", sid},
+    auto res = bob.Get("/mcp", httplib::Headers{{"Mcp-Session-Id", sid},
                                 {"Authorization", "Bearer tok-b"}});
 
     ASSERT_TRUE(res) << "the foreign GET opened a stream instead of answering 404";
@@ -1501,7 +1507,7 @@ TEST(SessionPrincipal, DeleteOnForeignSessionIsNotFound) {
     httplib::Client bob("127.0.0.1", s.port);
     bob.set_connection_timeout(2);
     bob.set_read_timeout(5);
-    auto del = bob.Delete("/mcp", {{"Mcp-Session-Id", sid},
+    auto del = bob.Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", sid},
                                    {"Authorization", "Bearer tok-b"}});
     ASSERT_TRUE(del);
     EXPECT_EQ(del->status, 404);
@@ -3976,7 +3982,7 @@ TEST_F(ServerTest, CleanupHandlersReceiveOnlyTheClosingSessionId) {
     const auto remaining = srv_->get_sessions();
     ASSERT_EQ(1u, remaining.size());
     EXPECT_EQ(sid_b, remaining.front().session_id);
-    auto deleted_b = cli_->Delete("/mcp", {{"Mcp-Session-Id", sid_b}});
+    auto deleted_b = cli_->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", sid_b}});
     ASSERT_TRUE(deleted_b);
     EXPECT_EQ(200, deleted_b->status);
     EXPECT_EQ((std::vector<std::string>{sid_a, sid_b}), first_seen);
