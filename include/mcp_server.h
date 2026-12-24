@@ -716,7 +716,7 @@ public:
          * client gets a diagnostic error instead); legacy ignores modern _meta
          * and serves every request by the legacy rules.
          */
-        protocol_eras protocol_eras{ protocol_eras::both };
+        mcp::protocol_eras protocol_eras{ mcp::protocol_eras::both };
 
         /**
          * Cache lifetime advertised on complete cacheable results (server/
