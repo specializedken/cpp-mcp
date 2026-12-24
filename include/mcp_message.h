@@ -10,6 +10,7 @@
 #define MCP_MESSAGE_H
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <string>
 #include <vector>
@@ -278,8 +279,8 @@ struct request {
 private:
     // Generate a unique ID
     static json generate_id() {
-        static int next_id = 1;
-        return next_id++;
+        static std::atomic<int> next_id{1};
+        return next_id.fetch_add(1, std::memory_order_relaxed);
     }
 };
 

@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -244,6 +245,30 @@ TEST(SseClientRegression, DestructionDoesNotWaitOutTheStream) {
     }
     // The read timeout is 30 s.
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+}
+
+TEST(RequestId, IsUniqueAcrossThreads) {
+    constexpr int threads = 8;
+    constexpr int per_thread = 2000;
+    std::vector<std::vector<int>> ids(threads);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&ids, t] {
+            for (int i = 0; i < per_thread; ++i) {
+                ids[t].push_back(request::create("ping").id.get<int>());
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    std::set<int> unique;
+    for (const auto& list : ids) {
+        unique.insert(list.begin(), list.end());
+    }
+    EXPECT_EQ(static_cast<size_t>(threads * per_thread), unique.size());
+    EXPECT_TRUE(request::create("ping").id.is_number_integer());
 }
 
 } // namespace
