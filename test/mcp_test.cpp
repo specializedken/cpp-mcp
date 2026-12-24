@@ -2685,6 +2685,65 @@ TEST_F(ServerTest, ToolCallRefusesUnusableKeywordValuesWhateverTheValue) {
     run_schema_cases(*srv_, *cli_, cases);
 }
 
+// The MCP specification: 2020-12 when "$schema" is absent, and an error that
+// says so for a dialect the server does not support.
+TEST_F(ServerTest, ToolCallRefusesUnsupportedSchemaDialects) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto add = [&](const json& schema, const json& value, const std::string& refusal) {
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+    };
+    auto dialect = [](const json& uri) {
+        return json{{"$schema", uri}, {"type", "string"}};
+    };
+
+    for (const char* scheme : {"http://", "https://"}) {
+        for (const char* name : {"json-schema.org/draft/2020-12/schema",
+                                 "json-schema.org/draft-07/schema"}) {
+            for (const char* end : {"", "#"}) {
+                add(dialect(std::string(scheme) + name + end), "x", "");
+            }
+        }
+    }
+
+    const std::string refused = "dialect that is not supported: '";
+    for (const std::string uri : {
+             "http://json-schema.org/draft-04/schema#",
+             "http://json-schema.org/draft-06/schema#",
+             "https://json-schema.org/draft/2019-09/schema",
+             "https://json-schema.org/draft/2020-12/schema##",
+             "json-schema.org/draft-07/schema", ""}) {
+        add(dialect(uri), "x", refused + uri + "'");
+        add({{"not", dialect(uri)}}, 1, refused + uri + "'");
+    }
+    add(dialect(std::string(5000, 'a')), "x", refused + std::string(100, 'a') + "...'");
+    // Not valid UTF-8 once cut or as it stands; the reply still has to be.
+    add(dialect(std::string(99, 'a') + "\xc3\xa9"), "x",
+        refused + std::string(99, 'a') + "?...'");
+    add(dialect(5), "x", "has invalid $schema schema");
+
+    // A draft-07 schema of the usual shape.
+    const json draft07 = {
+        {"$schema", "http://json-schema.org/draft-07/schema#"},
+        {"$id", "http://example.com/s"},
+        {"definitions", json::object()},
+        {"type", "object"},
+        {"properties", {{"tags", {{"type", "array"}, {"items", {{"type", "string"}}},
+                                  {"additionalItems", false}}},
+                        {"n", {{"type", "integer"}, {"exclusiveMinimum", 0}}}}},
+        {"required", {"n"}},
+        {"additionalProperties", false}};
+    add(draft07, {{"n", 1}, {"tags", {"a", "b"}}}, "");
+    add(draft07, {{"n", 0}}, "must be greater than the exclusive minimum");
+    add(draft07, {{"n", 1}, {"tags", {1}}}, "must be of type 'string'");
+    // Positional "items" means something else in 2020-12.
+    add({{"$schema", "http://json-schema.org/draft-07/schema#"},
+         {"items", {{{"type", "string"}}}}, {"additionalItems", false}},
+        json::array(), "unsupported array-form 'items'");
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
     tool no_args;
     no_args.name = "no_args";

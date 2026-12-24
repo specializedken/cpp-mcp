@@ -10,6 +10,7 @@
 #include <cmath>
 #include <optional>
 #include <regex>
+#include <string_view>
 
 namespace mcp {
 
@@ -58,6 +59,46 @@ bool schema_type_matches(const std::string& type, const mcp::json& value) {
     if (type == "boolean") return value.is_boolean();
     if (type == "null") return value.is_null();
     return false;
+}
+
+// A URI from a schema, fit to quote in an error: short, and printable ASCII so
+// that the reply is valid UTF-8 whatever bytes the schema holds.
+std::string quotable_uri(const std::string& uri) {
+    constexpr size_t max_length = 100;
+    std::string quoted = uri.substr(0, max_length);
+    for (char& c : quoted) {
+        if (c < 0x20 || c > 0x7e) {
+            c = '?';
+        }
+    }
+    return uri.size() > max_length ? quoted + "..." : quoted;
+}
+
+// Refuses a "$schema" that names a dialect other than 2020-12, which is also
+// what a schema without one gets, or draft-07.
+void check_dialect(const mcp::json& schema, const std::string& path) {
+    const auto found = schema.find("$schema");
+    if (found == schema.end()) {
+        return;
+    }
+    if (!found->is_string()) {
+        throw validation_refused{path + " has invalid $schema schema"};
+    }
+    const auto& uri = found->get_ref<const std::string&>();
+    std::string_view name = uri;
+    if (!name.empty() && name.back() == '#') {
+        name.remove_suffix(1);
+    }
+    const auto scheme_length = name.rfind("https://", 0) == 0 ? 8
+                             : name.rfind("http://", 0) == 0  ? 7
+                                                              : 0;
+    name.remove_prefix(scheme_length);
+    if (scheme_length == 0 || (name != "json-schema.org/draft/2020-12/schema" &&
+                               name != "json-schema.org/draft-07/schema")) {
+        throw validation_refused{
+            path + " uses a JSON Schema dialect that is not supported: '" +
+            quotable_uri(uri) + "'"};
+    }
 }
 
 // Refuses a keyword whose own value is unusable. This runs for every schema
@@ -282,6 +323,9 @@ bool validate_schema_type(const mcp::json& schema,
     if (!schema.is_object()) {
         throw validation_refused{path + " has an invalid JSON Schema"};
     }
+
+    // First, so that another dialect is reported as such, not by its keywords.
+    check_dialect(schema, path);
 
     static const std::array<const char*, 13> unsupported_keywords = {
         "$ref", "$dynamicRef", "contains", "dependentSchemas", "else", "if",
