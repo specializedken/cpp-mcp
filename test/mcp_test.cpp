@@ -2534,6 +2534,101 @@ TEST_F(ServerTest, ToolCallRefusesStringTooLongForPatternMatching) {
     EXPECT_EQ(calls.load(), 2);
 }
 
+// A schema that cannot be evaluated is not a mismatch: read as one, "not" turns
+// it into acceptance and "anyOf"/"oneOf" hide it behind another branch.
+TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
+    const json ref = {{"$ref", "#/$defs/x"}};
+    const json bad_pattern = {{"pattern", "("}};
+    const json bad_type = {{"type", 5}};
+    const json str = {{"type", "string"}};
+    auto negated = [](const json& s) { return json{{"not", s}}; };
+    auto one_of = [](const json& a, const json& b) {
+        return json{{"oneOf", json::array({a, b})}};
+    };
+    auto any_of = [](const json& a, const json& b) {
+        return json{{"anyOf", json::array({a, b})}};
+    };
+
+    struct schema_case {
+        std::string name;
+        json schema;
+        json value;
+        std::string refusal;  // part of the error text; empty if accepted
+    };
+    const std::string keyword = "unsupported JSON Schema keyword '$ref'";
+    const std::string pattern = "has invalid pattern schema";
+    const std::string type = "has invalid type schema";
+    const std::vector<schema_case> cases = {
+        {"not_ref", negated(ref), "x", keyword},
+        {"not_pattern", negated(bad_pattern), "x", pattern},
+        {"not_type", negated(bad_type), "x", type},
+        {"not_type_name", negated({{"type", "strin"}}), "x", type},
+        {"not_type_list", negated({{"type", {"strin"}}}), "x", type},
+        {"not_type_empty", negated({{"type", json::array()}}), "x", type},
+        {"not_not_ref", negated(negated(ref)), "x", keyword},
+        {"one_ref", one_of(ref, str), "x", keyword},
+        {"one_pattern", one_of(bad_pattern, str), "x", pattern},
+        {"one_type", one_of(bad_type, str), "x", type},
+        {"any_ref_first", any_of(ref, str), "x", keyword},
+        {"any_ref_last", any_of(str, ref), "x", keyword},
+        {"any_pattern", any_of(str, bad_pattern), "x", pattern},
+        {"any_type", any_of(str, bad_type), "x", type},
+        {"not_schema", negated(5), "x", "has an invalid JSON Schema"},
+        {"not_enum", negated({{"enum", json::array()}}), "x", "has invalid enum schema"},
+        {"not_all_of", negated({{"allOf", 5}}), "x", "has invalid allOf schema"},
+        {"not_any_of", negated({{"anyOf", 5}}), "x", "has invalid anyOf schema"},
+        {"not_one_of", negated({{"oneOf", 5}}), "x", "has invalid oneOf schema"},
+        {"not_length", negated({{"minLength", -1}}), "x", "has invalid minLength schema"},
+        {"not_pattern_kind", negated({{"pattern", 5}}), "x", pattern},
+        {"not_multiple", negated({{"multipleOf", 0}}), 3, "must be a multiple"},
+        {"not_required", negated({{"required", 5}}), json::object(),
+         "has invalid required schema"},
+        {"not_required_entry", negated({{"required", {"a", 5}}}), json::object(),
+         "has non-string required property"},
+        {"not_properties", negated({{"properties", 5}}), json::object(),
+         "has invalid properties schema"},
+        {"not_additional", negated({{"additionalProperties", 5}}), json::object(),
+         "has invalid additionalProperties schema"},
+        {"not_unique", negated({{"uniqueItems", 5}}), {1}, "has invalid uniqueItems schema"},
+        {"not_items", negated({{"items", 5}}), {1}, "has an invalid JSON Schema"},
+        // Valid schemas, where a mismatch is still only a mismatch.
+        {"not_matching", negated(str), "x", "matches a forbidden schema"},
+        {"not_mismatching", negated(str), 1, ""},
+        {"not_false", negated(false), "x", ""},
+        {"not_true", negated(true), "x", "matches a forbidden schema"},
+        {"any_false", any_of(false, str), "x", ""},
+        {"one_false", one_of(false, str), "x", ""},
+    };
+
+    tool combined;
+    combined.name = "combined";
+    combined.description = "Combinator input";
+    combined.parameters_schema = {{"type", "object"}, {"properties", json::object()}};
+    for (const auto& c : cases) {
+        combined.parameters_schema["properties"][c.name] = c.schema;
+    }
+    srv_->register_tool(combined, [](const json&, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", "ok"}}});
+    });
+
+    auto [sid, _] = mcp_initialize(*cli_);
+    int id = 100;
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
+                        {"params", {{"name", "combined"},
+                                    {"arguments", {{c.name, c.value}}}}}};
+        auto res = mcp_post(*cli_, "/mcp", request, sid);
+        ASSERT_EQ(res["_status"], 200);
+        const auto& result = res["_body"]["result"];
+        EXPECT_EQ(result["isError"].get<bool>(), !c.refusal.empty());
+        if (!c.refusal.empty()) {
+            const auto message = result["content"][0]["text"].get<std::string>();
+            EXPECT_NE(message.find(c.refusal), std::string::npos) << message;
+        }
+    }
+}
+
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
     tool no_args;
     no_args.name = "no_args";

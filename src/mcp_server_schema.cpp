@@ -21,10 +21,11 @@ bool validate_schema_type(const mcp::json& schema,
                           const std::string& path,
                           std::string& error);
 
-// Thrown for a string too long to run a pattern on. It is not an ordinary
-// mismatch: "not" and "oneOf" would turn one of those into acceptance, so it
-// has to abandon the whole validation.
-struct pattern_input_too_long {
+// Thrown when a value cannot be checked: the schema is invalid or unsupported,
+// or a string is too long to run its pattern on. This is not a mismatch: "not",
+// "anyOf" and "oneOf" would turn one of those into acceptance, so it has to
+// abandon the whole validation.
+struct validation_refused {
     std::string message;
 };
 
@@ -36,6 +37,13 @@ size_t utf8_code_point_count(const std::string& value) {
         }
     }
     return count;
+}
+
+bool is_schema_type_name(const std::string& type) {
+    static const std::array<const char*, 7> names = {
+        "array", "boolean", "integer", "null", "number", "object", "string"
+    };
+    return std::find(names.begin(), names.end(), type) != names.end();
 }
 
 bool schema_type_matches(const std::string& type, const mcp::json& value) {
@@ -62,8 +70,7 @@ bool validate_size_constraint(const mcp::json& schema, const char* keyword,
     const auto& bound = schema[keyword];
     const double limit = bound.is_number() ? bound.get<double>() : -1;
     if (limit < 0 || std::trunc(limit) != limit) {
-        error = path + " has invalid " + keyword + " schema";
-        return false;
+        throw validation_refused{path + " has invalid " + keyword + " schema"};
     }
     const auto size = static_cast<double>(actual);
     if (minimum ? size < limit : size > limit) {
@@ -79,8 +86,7 @@ bool validate_schema_combinators(const mcp::json& schema,
                                  std::string& error) {
     if (schema.contains("allOf")) {
         if (!schema["allOf"].is_array()) {
-            error = path + " has invalid allOf schema";
-            return false;
+            throw validation_refused{path + " has invalid allOf schema"};
         }
         for (const auto& subschema : schema["allOf"]) {
             if (!validate_schema_type(subschema, value, path, error)) {
@@ -91,15 +97,15 @@ bool validate_schema_combinators(const mcp::json& schema,
 
     if (schema.contains("anyOf")) {
         if (!schema["anyOf"].is_array() || schema["anyOf"].empty()) {
-            error = path + " has invalid anyOf schema";
-            return false;
+            throw validation_refused{path + " has invalid anyOf schema"};
         }
         bool matched = false;
+        // Every branch is checked, even after a match, so that one which
+        // cannot be evaluated is refused wherever it sits in the list.
         for (const auto& subschema : schema["anyOf"]) {
             std::string ignored;
             if (validate_schema_type(subschema, value, path, ignored)) {
                 matched = true;
-                break;
             }
         }
         if (!matched) {
@@ -110,8 +116,7 @@ bool validate_schema_combinators(const mcp::json& schema,
 
     if (schema.contains("oneOf")) {
         if (!schema["oneOf"].is_array() || schema["oneOf"].empty()) {
-            error = path + " has invalid oneOf schema";
-            return false;
+            throw validation_refused{path + " has invalid oneOf schema"};
         }
         size_t matches = 0;
         for (const auto& subschema : schema["oneOf"]) {
@@ -154,15 +159,16 @@ bool validate_object_schema(const mcp::json& schema,
     }
 
     if (schema.contains("required") && !schema["required"].is_array()) {
-        error = path + " has invalid required schema";
-        return false;
+        throw validation_refused{path + " has invalid required schema"};
     }
     if (schema.contains("required")) {
+        // The whole list first: a missing property must not hide a bad entry.
         for (const auto& required : schema["required"]) {
             if (!required.is_string()) {
-                error = path + " has non-string required property";
-                return false;
+                throw validation_refused{path + " has non-string required property"};
             }
+        }
+        for (const auto& required : schema["required"]) {
             const auto key = required.get<std::string>();
             if (!value.contains(key)) {
                 error = "Missing required parameter '" + key + "'";
@@ -172,8 +178,7 @@ bool validate_object_schema(const mcp::json& schema,
     }
 
     if (schema.contains("properties") && !schema["properties"].is_object()) {
-        error = path + " has invalid properties schema";
-        return false;
+        throw validation_refused{path + " has invalid properties schema"};
     }
     if (schema.contains("properties")) {
         const auto& properties = schema["properties"];
@@ -190,8 +195,7 @@ bool validate_object_schema(const mcp::json& schema,
     if (schema.contains("additionalProperties")) {
         const auto& additional = schema["additionalProperties"];
         if (!additional.is_boolean() && !additional.is_object()) {
-            error = path + " has invalid additionalProperties schema";
-            return false;
+            throw validation_refused{path + " has invalid additionalProperties schema"};
         }
         for (const auto& [key, item] : value.items()) {
             const bool declared = schema.contains("properties") &&
@@ -225,8 +229,7 @@ bool validate_schema_type(const mcp::json& schema,
         return false;
     }
     if (!schema.is_object()) {
-        error = path + " has an invalid JSON Schema";
-        return false;
+        throw validation_refused{path + " has an invalid JSON Schema"};
     }
 
     static const std::array<const char*, 13> unsupported_keywords = {
@@ -236,8 +239,8 @@ bool validate_schema_type(const mcp::json& schema,
     };
     for (const char* keyword : unsupported_keywords) {
         if (schema.contains(keyword)) {
-            error = path + " uses unsupported JSON Schema keyword '" + keyword + "'";
-            return false;
+            throw validation_refused{
+                path + " uses unsupported JSON Schema keyword '" + keyword + "'"};
         }
     }
 
@@ -247,8 +250,7 @@ bool validate_schema_type(const mcp::json& schema,
     }
     if (schema.contains("enum")) {
         if (!schema["enum"].is_array() || schema["enum"].empty()) {
-            error = path + " has invalid enum schema";
-            return false;
+            throw validation_refused{path + " has invalid enum schema"};
         }
         bool matched = false;
         for (const auto& candidate : schema["enum"]) {
@@ -271,24 +273,26 @@ bool validate_schema_type(const mcp::json& schema,
         bool matched = false;
         if (schema["type"].is_string()) {
             const auto expected_type = schema["type"].get<std::string>();
+            if (!is_schema_type_name(expected_type)) {
+                throw validation_refused{path + " has invalid type schema"};
+            }
             matched = schema_type_matches(expected_type, value);
             if (!matched) {
                 error = path + " must be of type '" + expected_type + "'";
                 return false;
             }
-        } else if (schema["type"].is_array()) {
+        } else if (schema["type"].is_array() && !schema["type"].empty()) {
             for (const auto& type : schema["type"]) {
-                if (!type.is_string()) {
-                    error = path + " has invalid type schema";
-                    return false;
+                if (!type.is_string() ||
+                    !is_schema_type_name(type.get_ref<const std::string&>())) {
+                    throw validation_refused{path + " has invalid type schema"};
                 }
                 if (schema_type_matches(type.get<std::string>(), value)) {
                     matched = true;
                 }
             }
         } else {
-            error = path + " has invalid type schema";
-            return false;
+            throw validation_refused{path + " has invalid type schema"};
         }
         if (!matched) {
             error = path + " has the wrong type";
@@ -308,8 +312,7 @@ bool validate_schema_type(const mcp::json& schema,
             return false;
         }
         if (schema.contains("uniqueItems") && !schema["uniqueItems"].is_boolean()) {
-            error = path + " has invalid uniqueItems schema";
-            return false;
+            throw validation_refused{path + " has invalid uniqueItems schema"};
         }
         if (schema.value("uniqueItems", false)) {
             for (size_t i = 0; i < value.size(); ++i) {
@@ -343,13 +346,12 @@ bool validate_schema_type(const mcp::json& schema,
         }
         if (schema.contains("pattern")) {
             if (!schema["pattern"].is_string()) {
-                error = path + " has invalid pattern schema";
-                return false;
+                throw validation_refused{path + " has invalid pattern schema"};
             }
             // libstdc++ matches recursively, so a long enough input overflows
             // the stack. Refuse it before std::regex sees it.
             if (string_value.size() > MCP_MAX_PATTERN_LENGTH) {
-                throw pattern_input_too_long{
+                throw validation_refused{
                     path + " is too long to check against the required pattern (limit " +
                     std::to_string(MCP_MAX_PATTERN_LENGTH) + " bytes)"};
             }
@@ -360,8 +362,7 @@ bool validate_schema_type(const mcp::json& schema,
                     return false;
                 }
             } catch (const std::regex_error&) {
-                error = path + " has invalid pattern schema";
-                return false;
+                throw validation_refused{path + " has invalid pattern schema"};
             }
         }
         return true;
@@ -391,8 +392,12 @@ bool validate_schema_type(const mcp::json& schema,
         }
         if (schema.contains("multipleOf") && schema["multipleOf"].is_number()) {
             const double divisor = schema["multipleOf"].get<double>();
-            if (divisor <= 0.0 ||
-                std::abs(std::remainder(number, divisor)) > 1e-9 * std::max(1.0, std::abs(number))) {
+            if (divisor <= 0.0) {
+                throw validation_refused{
+                    path + " must be a multiple of the configured value"};
+            }
+            if (std::abs(std::remainder(number, divisor)) >
+                1e-9 * std::max(1.0, std::abs(number))) {
                 error = path + " must be a multiple of the configured value";
                 return false;
             }
@@ -411,7 +416,7 @@ bool validate_tool_arguments(const mcp::json& schema,
                              std::string& error) {
     try {
         return validate_schema_type(schema, args, "arguments", error);
-    } catch (const pattern_input_too_long& refused) {
+    } catch (const validation_refused& refused) {
         error = refused.message;
         return false;
     }
