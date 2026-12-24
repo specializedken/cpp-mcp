@@ -79,12 +79,20 @@ public:
                 changed_.notify_all();
                 return;
             }
+            if (message["method"] == "ask-back") {
+                // First a request of the server's own that has the same id.
+                const json own = {{"jsonrpc", "2.0"}, {"id", message["id"]}, {"method", "roots/list"}};
+                streams_[id]->events.push_back("event: message\r\ndata: " + own.dump() + "\r\n\r\n");
+            }
+            json result = json::object();
+            if (message["method"] == "initialize") {
+                result["capabilities"] = json::object();
+            } else if (message["method"] == "ask-back") {
+                result["answered"] = true;
+            }
             const json reply = {{"jsonrpc", "2.0"},
                                 {"id", message["id"]},
-                                {"result",
-                                 message["method"] == "initialize"
-                                     ? json{{"capabilities", json::object()}}
-                                     : json::object()}};
+                                {"result", result}};
             streams_[id]->events.push_back("event: message\r\ndata: " + reply.dump() +
                                            "\r\n\r\n");
             changed_.notify_all();
@@ -173,6 +181,17 @@ TEST(SseClientRegression, AuthTokenAndCustomHeadersReachStreamAndPosts) {
         EXPECT_EQ("b", header(headers, "X-Trace"));
         EXPECT_EQ(1u, headers.count("Authorization"));
     }
+}
+
+// Each side numbers its own requests, so a server's request can carry the id of
+// one the client is waiting on.
+TEST(SseClientRegression, ServerRequestIsNotTakenForAReply) {
+    FakeSseServer server;
+    sse_client client(server.url());
+    ASSERT_TRUE(client.initialize("test", "1"));
+
+    const json result = client.send_request("ask-back").result;
+    EXPECT_EQ(true, result.value("answered", false)) << result.dump();
 }
 
 TEST(SseClientRegression, InitializeTwiceReplacesTheConnection) {

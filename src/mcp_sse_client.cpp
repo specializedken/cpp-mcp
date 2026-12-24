@@ -441,7 +441,10 @@ bool sse_client::parse_sse_data(const char* data, size_t length) {
             try {
                 json response = json::parse(data_content);
                 
-                if (response.contains("jsonrpc") && response.contains("id") && !response["id"].is_null()) {
+                if (response.contains("method")) {
+                    // A request or notification from the server: not supported.
+                    LOG_INFO("Ignoring server message: ", response["method"].dump());
+                } else if (response.contains("jsonrpc") && response.contains("id") && !response["id"].is_null()) {
                     json id = response["id"];
                     
                     std::lock_guard<std::mutex> lock(response_mutex_);
