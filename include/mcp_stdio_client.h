@@ -32,6 +32,9 @@
 
 namespace mcp {
 
+// Test-only access to the client's internals, defined in test/.
+struct stdio_client_test_access;
+
 /**
  * @class stdio_client
  * @brief Client for connecting to MCP servers using stdio transport
@@ -53,6 +56,8 @@ public:
 
     /**
      * @brief Destructor
+     * @note Calls still in progress on other threads fail with mcp_exception,
+     *       and the destructor waits for them to leave the client
      */
     ~stdio_client() override;
     
@@ -163,6 +168,8 @@ public:
     bool is_running() const override;
 
 private:
+    friend struct stdio_client_test_access;
+    
     // Start server process
     bool start_server_process();
     
@@ -175,11 +182,18 @@ private:
     // Send JSON-RPC request
     json send_jsonrpc(const request& req);
     
+    // Write one whole frame to the server's stdin. Returns an empty string, or
+    // why it could not
+    std::string write_frame(const std::string& frame);
+    
+    // Complete every waiting request with an error. Needs response_mutex_
+    void fail_pending_requests(const std::string& reason);
+    
     // Server command
     std::string command_;
     
     // Process ID
-    int process_id_ = -1;
+    std::atomic<int> process_id_{-1};
     
 #if defined(_WIN32)
     // Windows platform specific process handle
@@ -199,8 +213,14 @@ private:
     // Read thread
     std::unique_ptr<std::thread> read_thread_;
     
-    // Running status
+    // Whether requests can be sent: cleared when the server goes away
     std::atomic<bool> running_{false};
+    
+    // Set while the client releases the server process
+    std::atomic<bool> stopping_{false};
+    
+    // Serializes writes to the server's stdin
+    std::mutex write_mutex_;
     
     // Client capabilities
     json capabilities_;
@@ -214,8 +234,12 @@ private:
     // Request ID to Promise mapping, used for asynchronous waiting for responses
     std::map<json, std::promise<json>> pending_requests_;
     
-    // Response processing mutex
+    // Response processing mutex, guards pending_requests_ and active_senders_
     std::mutex response_mutex_;
+    
+    // Calls currently inside send_jsonrpc, which stopping waits for
+    int active_senders_ = 0;
+    std::condition_variable senders_cv_;
     
     // Initialization status
     std::atomic<bool> initialized_{false};

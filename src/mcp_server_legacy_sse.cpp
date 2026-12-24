@@ -20,6 +20,13 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
         reject_authorization(res, authorization.result);
         return;
     }
+    // httplib routes HEAD here too, and never runs a HEAD reply's content
+    // provider: the session it created would hold its slot with no stream.
+    if (req.method == "HEAD") {
+        res.set_header("Allow", "GET, OPTIONS");
+        set_jsonrpc_error(res, 405, nullptr, error_code::invalid_request, "Method not allowed");
+        return;
+    }
 
     reap_finished_sse_threads();
 
@@ -147,7 +154,11 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
             
             return false;
         }
-    });
+    },
+    // The stream is the session, so the session ends however the response does.
+    // The provider alone cannot see to that: httplib does not call it again, or
+    // at all, once it has noticed that the peer is gone.
+    [this, session_id](bool) { close_session(session_id); });
 }
 
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
@@ -227,6 +238,8 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     // Check if the session exists — and belongs to this caller. A mismatched
     // binding is answered exactly like an unknown session.
     std::shared_ptr<event_dispatcher> dispatcher;
+    // Keeps the session from expiring until the queued work below is done.
+    std::shared_ptr<void> busy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto disp_it = session_dispatchers_.find(session_id);
@@ -244,6 +257,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             return;
         }
         dispatcher = disp_it->second;
+        busy = event_dispatcher::keep_active(dispatcher);
     }
 
     // The request passed auth and binding: only now does it count as activity.
@@ -280,7 +294,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         // Process it asynchronously in the thread pool
         try {
             const std::string remote_addr = req.remote_addr;
-            thread_pool_.enqueue([this, mcp_req, session_id, remote_addr]() {
+            thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, busy]() {
                 server_thread_scope scope(this);
                 if (!running_) {
                     return; // Shutdown drops work that has not started.
@@ -304,7 +318,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     try {
         const std::string remote_addr = req.remote_addr;
         const detail::state_caller caller = caller_of(authorization);
-        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher, caller]() {
+        thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher, caller, busy]() {
             server_thread_scope scope(this);
             // Shutdown drops work that has not started: its response can no
             // longer be delivered, and stop() would wait out its side effects.

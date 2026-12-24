@@ -18,6 +18,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #endif
 
@@ -25,8 +27,132 @@
 #include <sstream>
 #include <iostream>
 #include <chrono>
+#include <system_error>
 
 namespace mcp {
+
+namespace {
+
+#if !defined(_WIN32)
+
+// How long a blocked read or write waits before looking at the client's state
+// again, which bounds how long stopping takes.
+constexpr int poll_interval_ms = 100;
+
+// Creates a pipe whose ends are both close-on-exec, so that no other child of
+// the host inherits them, and both above the standard descriptors, so that the
+// dup2 calls in the child can never be handed their own target (possible when
+// the host runs with stdin or stdout closed).
+bool make_pipe(int (&fds)[2]) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    if (pipe2(fds, O_CLOEXEC) == -1) {
+        return false;
+    }
+#else
+    // No pipe2 (macOS): a fork on another thread between these calls can
+    // still inherit the descriptors.
+    if (pipe(fds) == -1) {
+        return false;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+    for (int& fd : fds) {
+        if (fd > STDERR_FILENO) {
+            continue;
+        }
+        const int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved == -1) {
+            const int error = errno;
+            close(fds[0]);
+            close(fds[1]);
+            errno = error;
+            return false;
+        }
+        close(fd);
+        fd = moved;
+    }
+    return true;
+}
+
+bool set_nonblocking(int fd) {
+    const int flags = fcntl(fd, F_GETFL, 0);
+    return flags != -1 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
+}
+
+// Keeps a write to a closed pipe from killing the host. A library must not
+// change the process-wide SIGPIPE disposition, so the signal is blocked for
+// the calling thread only, and the one our write raised is consumed before the
+// previous mask comes back. A SIGPIPE that was already pending is left alone.
+//
+// macOS raises the signal against the whole process, where a thread's mask
+// cannot contain it; there the descriptor is marked F_SETNOSIGPIPE instead and
+// this guard is not needed.
+class sigpipe_guard {
+public:
+#if defined(F_SETNOSIGPIPE)
+    void raised() {}
+#else
+    sigpipe_guard() {
+        sigemptyset(&sigpipe_);
+        sigaddset(&sigpipe_, SIGPIPE);
+        was_pending_ = pending();
+        pthread_sigmask(SIG_BLOCK, &sigpipe_, &previous_);
+    }
+
+    ~sigpipe_guard() {
+        // sigwait rather than sigtimedwait, which not every POSIX system has:
+        // it returns at once because the signal is known to be pending.
+        if (raised_ && !was_pending_ && pending()) {
+            int signal_number = 0;
+            sigwait(&sigpipe_, &signal_number);
+        }
+        pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
+    }
+
+    sigpipe_guard(const sigpipe_guard&) = delete;
+    sigpipe_guard& operator=(const sigpipe_guard&) = delete;
+
+    // Call when a write failed with EPIPE.
+    void raised() { raised_ = true; }
+
+private:
+    static bool pending() {
+        sigset_t set;
+        sigemptyset(&set);
+        sigpending(&set);
+        return sigismember(&set, SIGPIPE) == 1;
+    }
+
+    sigset_t sigpipe_;
+    sigset_t previous_;
+    bool was_pending_ = false;
+    bool raised_ = false;
+#endif
+};
+
+// Reports a failure in the forked child. Only async-signal-safe calls are
+// allowed there: the logger's mutex may have been held when the host forked.
+void child_error(const char* message) {
+    const ssize_t ignored = write(STDERR_FILENO, message, strlen(message));
+    static_cast<void>(ignored);
+}
+
+#endif
+
+// The error entry a pending request is completed with when the client, rather
+// than the server, fails it.
+json connection_error(const std::string& message) {
+    return {
+        {"isError", true},
+        {"error", {
+            {"code", static_cast<int>(error_code::internal_error)},
+            {"message", message}
+        }}
+    };
+}
+
+} // namespace
 
 stdio_client::stdio_client(const std::string& command, const json& env_vars, const json& capabilities)
     : command_(command), capabilities_(capabilities), env_vars_(env_vars) {
@@ -187,7 +313,22 @@ json stdio_client::list_resource_templates() {
 }
 
 bool stdio_client::is_running() const {
-    return running_;
+    if (!running_) {
+        return false;
+    }
+    
+    // The pipes can outlive the process (a grandchild may hold them), so ask
+    // about the process itself, without reaping it: stopping does that.
+#if defined(_WIN32)
+    return WaitForSingleObject(process_handle_, 0) == WAIT_TIMEOUT;
+#else
+    siginfo_t info{};
+    if (waitid(P_PID, static_cast<id_t>(process_id_.load()), &info, WEXITED | WNOHANG | WNOWAIT) == -1) {
+        // ECHILD: already reaped, as happens when the host ignores SIGCHLD
+        return errno != ECHILD;
+    }
+    return info.si_pid == 0;
+#endif
 }
 
 void stdio_client::set_environment_variables(const json& env_vars) {
@@ -203,6 +344,10 @@ bool stdio_client::start_server_process() {
         LOG_INFO("Server process already running");
         return true;
     }
+    
+    // Release what is left of a previous process that exited on its own
+    stop_server_process();
+    stopping_ = false;
     
     LOG_INFO("Starting server process: ", command_);
 
@@ -328,15 +473,49 @@ bool stdio_client::start_server_process() {
     DWORD timeout = 100; // milliseconds
     SetNamedPipeHandleState(stdout_pipe_[0], &mode, NULL, &timeout);
     
+    // Non-blocking writes too, so that a server that stops reading cannot
+    // keep the client from stopping
+    DWORD write_mode = PIPE_NOWAIT;
+    SetNamedPipeHandleState(stdin_pipe_[1], &write_mode, NULL, NULL);
+    
 #else
     // POSIX implementation
+    // Everything the child needs is prepared here: after fork it should not
+    // allocate or take locks that another thread may have been holding.
+    std::vector<std::pair<std::string, std::string>> environment;
+    try {
+        for (const auto& [key, value] : env_vars_.items()) {
+            environment.emplace_back(key, convert_to_string(value));
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("Invalid environment variable: ", e.what());
+        return false;
+    }
+    
+    std::vector<std::string> args;
+    std::istringstream iss(command_);
+    std::string arg;
+    while (iss >> arg) {
+        args.push_back(arg);
+    }
+    if (args.empty()) {
+        LOG_ERROR("Server command is empty");
+        return false;
+    }
+    
+    std::vector<char*> c_args;
+    for (auto& a : args) {
+        c_args.push_back(const_cast<char*>(a.c_str()));
+    }
+    c_args.push_back(nullptr);
+    
     // Create pipes
-    if (pipe(stdin_pipe_) == -1) {
+    if (!make_pipe(stdin_pipe_)) {
         LOG_ERROR("Failed to create stdin pipe: ", strerror(errno));
         return false;
     }
     
-    if (pipe(stdout_pipe_) == -1) {
+    if (!make_pipe(stdout_pipe_)) {
         LOG_ERROR("Failed to create stdout pipe: ", strerror(errno));
         close(stdin_pipe_[0]);
         close(stdin_pipe_[1]);
@@ -356,61 +535,31 @@ bool stdio_client::start_server_process() {
     }
     
     if (process_id_ == 0) {
-        // Child process
+        // Child process. It leaves with _exit, which does not run the host's
+        // atexit handlers or flush its stdio buffers a second time.
         
         // Set environment variables
-        if (!env_vars_.empty()) {
-            for (const auto& [key, value] : env_vars_.items()) {
-                std::string env_var_value = convert_to_string(value);
-                if (setenv(key.c_str(), env_var_value.c_str(), 1) != 0) {
-                    LOG_ERROR("Failed to set environment variable: ", key);
-                }
+        for (const auto& [key, value] : environment) {
+            if (setenv(key.c_str(), value.c_str(), 1) != 0) {
+                child_error("Failed to set an environment variable\n");
             }
         }
         
-        // Close unnecessary pipe ends
-        close(stdin_pipe_[1]);  // Close write end
-        close(stdout_pipe_[0]); // Close read end
-        
-        // Redirect standard input/output
-        if (dup2(stdin_pipe_[0], STDIN_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdin: ", strerror(errno));
-            exit(EXIT_FAILURE);
+        // Redirect standard input/output. The original descriptors are
+        // close-on-exec; the duplicates made here are not.
+        if (dup2(stdin_pipe_[0], STDIN_FILENO) == -1 ||
+            dup2(stdout_pipe_[1], STDOUT_FILENO) == -1) {
+            child_error("Failed to redirect the standard streams\n");
+            _exit(EXIT_FAILURE);
         }
-        
-        if (dup2(stdout_pipe_[1], STDOUT_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdout: ", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        
-        // Close already redirected file descriptors
-        close(stdin_pipe_[0]);
-        close(stdout_pipe_[1]);
-        
-        // Set non-blocking mode
-        // int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        // fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-        
-        // Execute command
-        std::vector<std::string> args;
-        std::istringstream iss(command_);
-        std::string arg;
-        
-        while (iss >> arg) {
-            args.push_back(arg);
-        }
-        
-        std::vector<char*> c_args;
-        for (auto& a : args) {
-            c_args.push_back(const_cast<char*>(a.c_str()));
-        }
-        c_args.push_back(nullptr);
         
         execvp(c_args[0], c_args.data());
         
         // If execvp returns, it means an error occurred
-        LOG_ERROR("Failed to execute command: ", strerror(errno));
-        exit(EXIT_FAILURE);
+        child_error("Failed to execute command: ");
+        child_error(c_args[0]);
+        child_error("\n");
+        _exit(EXIT_FAILURE);
     }
     
     // Parent process
@@ -419,9 +568,14 @@ bool stdio_client::start_server_process() {
     close(stdin_pipe_[0]);  // Close read end
     close(stdout_pipe_[1]); // Close write end
     
-    // Set non-blocking mode
-    int flags = fcntl(stdout_pipe_[0], F_GETFL, 0);
-    fcntl(stdout_pipe_[0], F_SETFL, flags | O_NONBLOCK);
+    // Both of the parent's ends are non-blocking, so that neither reading
+    // nor writing can keep the client from stopping
+    if (!set_nonblocking(stdin_pipe_[1]) || !set_nonblocking(stdout_pipe_[0])) {
+        LOG_WARNING("Failed to make the pipes non-blocking: ", strerror(errno));
+    }
+#if defined(F_SETNOSIGPIPE)
+    fcntl(stdin_pipe_[1], F_SETNOSIGPIPE, 1);
+#endif
     
     // Check if process is still running
     int status;
@@ -429,24 +583,12 @@ bool stdio_client::start_server_process() {
     
     if (result == process_id_) {
         LOG_ERROR("Server process exited immediately with status: ", WEXITSTATUS(status));
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
         close(stdin_pipe_[1]);
         close(stdout_pipe_[0]);
         
         return false;
     } else if (result == -1) {
         LOG_ERROR("Failed to check process status: ", strerror(errno));
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
         close(stdin_pipe_[1]);
         close(stdout_pipe_[0]);
         
@@ -454,7 +596,11 @@ bool stdio_client::start_server_process() {
     }
 #endif
     
-    running_ = true;
+    {
+        // Under the lock so that a caller who sees running_ sees the pipes too
+        std::lock_guard<std::mutex> lock(response_mutex_);
+        running_ = true;
+    }
     
     // Start read thread
     read_thread_ = std::make_unique<std::thread>(&stdio_client::read_thread_func, this);
@@ -467,54 +613,56 @@ bool stdio_client::start_server_process() {
     DWORD exit_code;
     if (GetExitCodeProcess(process_handle_, &exit_code) && exit_code != STILL_ACTIVE) {
         LOG_ERROR("Server process exited immediately with status: ", exit_code);
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
-        CloseHandle(stdin_pipe_[1]);
-        CloseHandle(stdout_pipe_[0]);
-        CloseHandle(process_handle_);
-        
+        stop_server_process();
         return false;
     }
 #endif
     
-    LOG_INFO("Server process started successfully, PID: ", process_id_);
+    LOG_INFO("Server process started successfully, PID: ", process_id_.load());
     return true;
 }
 
 void stdio_client::stop_server_process() {
-    if (!running_) {
+    // The read thread exists exactly as long as there is something to release,
+    // whether or not the server is still there.
+    if (!read_thread_) {
         return;
     }
     
     LOG_INFO("Stopping server process...");
     
-    running_ = false;
+    // Abort the calls in flight on other threads and wait until they have left:
+    // writers notice running_, waiting requests are completed here. Only then
+    // is it safe to close the pipes and, from the destructor, to go away.
+    {
+        std::unique_lock<std::mutex> lock(response_mutex_);
+        stopping_ = true;
+        running_ = false;
+        fail_pending_requests("Client is stopping");
+        senders_cv_.wait(lock, [this] { return active_senders_ == 0; });
+    }
+    
+    // Closing stdin is the server's cue to exit
+#if defined(_WIN32)
+    CloseHandle(stdin_pipe_[1]);
+    stdin_pipe_[1] = NULL;
+#else
+    close(stdin_pipe_[1]);
+    stdin_pipe_[1] = -1;
+#endif
+    
+    // The read thread notices stopping_; its pipe is closed only once it is gone
+    read_thread_->join();
+    read_thread_.reset();
     
 #if defined(_WIN32)
     // Windows implementation
-    // Close pipes
-    if (stdin_pipe_[1] != NULL) {
-        CloseHandle(stdin_pipe_[1]);
-        stdin_pipe_[1] = NULL;
-    }
-    
-    if (stdout_pipe_[0] != NULL) {
-        CloseHandle(stdout_pipe_[0]);
-        stdout_pipe_[0] = NULL;
-    }
-    
-    // Wait for read thread to finish
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
-    }
+    CloseHandle(stdout_pipe_[0]);
+    stdout_pipe_[0] = NULL;
     
     // Terminate process
     if (process_handle_ != NULL) {
-        LOG_INFO("Terminating process: ", process_id_);
+        LOG_INFO("Terminating process: ", process_id_.load());
         TerminateProcess(process_handle_, 0);
         
         // Wait for process to finish
@@ -534,42 +682,31 @@ void stdio_client::stop_server_process() {
     }
 #else
     // POSIX implementation
-    // Close pipes
-    if (stdin_pipe_[1] != -1) {
-        close(stdin_pipe_[1]);
-        stdin_pipe_[1] = -1;
-    }
+    close(stdout_pipe_[0]);
+    stdout_pipe_[0] = -1;
     
-    if (stdout_pipe_[0] != -1) {
-        close(stdout_pipe_[0]);
-        stdout_pipe_[0] = -1;
-    }
-    
-    // Wait for read thread to finish
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
-    }
-    
-    // Terminate process
-    if (process_id_ > 0) {
-        LOG_INFO("Sending SIGTERM to process: ", process_id_);
-        kill(process_id_, SIGTERM);
-        
-        // Wait for process to finish
+    // Terminate process. Reap first: a process that is already gone needs no
+    // signal.
+    const pid_t pid = process_id_;
+    if (pid > 0) {
         int status;
-        pid_t result = waitpid(process_id_, &status, WNOHANG);
-        
-        if (result == 0) {
-            // Process is still running, wait for a while
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            LOG_INFO("Sending SIGTERM to process: ", pid);
+            kill(pid, SIGTERM);
             
-            result = waitpid(process_id_, &status, WNOHANG);
+            // Give it two seconds to finish
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            pid_t result = 0;
+            while ((result = waitpid(pid, &status, WNOHANG)) == 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             
             if (result == 0) {
                 // Process is still running, force termination
                 LOG_WARNING("Process did not terminate, sending SIGKILL");
-                kill(process_id_, SIGKILL);
-                waitpid(process_id_, &status, 0);
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
             }
         }
         
@@ -595,7 +732,7 @@ void stdio_client::read_thread_func() {
     // Give the process some startup time (similar to UNIX implementation)
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     
-    while (running_) {
+    while (!stopping_) {
         // Read data
         BOOL success = ReadFile(stdout_pipe_[0], buffer, buffer_size - 1, &bytes_read, NULL);
         
@@ -616,7 +753,7 @@ void stdio_client::read_thread_func() {
                         json message = json::parse(line);
                         
                         if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
+                            if (message.contains("id") && !message["id"].is_null() && !message.contains("method")) {
                                 // This is a response
                                 json id = message["id"];
                                 
@@ -706,7 +843,19 @@ void stdio_client::read_thread_func() {
     }
 #else
     // POSIX implementation
-    while (running_) {
+    // Not tied to running_: a failed write clears that, while replies the
+    // server sent before going away may still be waiting in the pipe.
+    while (!stopping_) {
+        pollfd readable{stdout_pipe_[0], POLLIN, 0};
+        const int ready = poll(&readable, 1, poll_interval_ms);
+        if (ready == 0 || (ready == -1 && errno == EINTR)) {
+            continue;
+        }
+        if (ready == -1) {
+            LOG_ERROR("Error waiting on pipe: ", strerror(errno));
+            break;
+        }
+        
         // Read data
         ssize_t bytes_read = read(stdout_pipe_[0], buffer, buffer_size - 1);
         
@@ -725,7 +874,7 @@ void stdio_client::read_thread_func() {
                         json message = json::parse(line);
                         
                         if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
+                            if (message.contains("id") && !message["id"].is_null() && !message.contains("method")) {
                                 // This is a response
                                 json id = message["id"];
                                 
@@ -765,10 +914,7 @@ void stdio_client::read_thread_func() {
             LOG_WARNING("Pipe closed by server");
             break;
         } else if (bytes_read == -1) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // No data to read in non-blocking mode
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 LOG_ERROR("Error reading from pipe: ", strerror(errno));
                 break;
             }
@@ -776,48 +922,121 @@ void stdio_client::read_thread_func() {
     }
 #endif
     
+    // Nothing can answer the requests still waiting, and none may be added
+    {
+        std::lock_guard<std::mutex> lock(response_mutex_);
+        running_ = false;
+        fail_pending_requests("Server process closed the connection");
+    }
+    
     LOG_INFO("Read thread stopped");
 }
 
-json stdio_client::send_jsonrpc(const request& req) {
-    if (!running_) {
-        throw mcp_exception(error_code::internal_error, "Server process not running");
+void stdio_client::fail_pending_requests(const std::string& reason) {
+    for (auto& [id, promise] : pending_requests_) {
+        promise.set_value(connection_error(reason));
     }
+    pending_requests_.clear();
+}
+
+std::string stdio_client::write_frame(const std::string& frame) {
+    // One frame at a time: a large one takes several writes. response_mutex_
+    // is not held here, so replies are still delivered while a write waits for
+    // the server to make room.
+    std::lock_guard<std::mutex> lock(write_mutex_);
     
-    json req_json = req.to_json();
-    std::string req_str = req_json.dump() + "\n";
-    
-#if defined(_WIN32)
-    // Windows implementation
-    DWORD bytes_written;
-    BOOL success = WriteFile(stdin_pipe_[1], req_str.c_str(), static_cast<DWORD>(req_str.size()), &bytes_written, NULL);
-    
-    if (!success || bytes_written != static_cast<DWORD>(req_str.size())) {
-        LOG_ERROR("Failed to write complete request: ", GetLastError());
-        throw mcp_exception(error_code::internal_error, "Failed to write to pipe");
-    }
-#else
-    // POSIX implementation
-    ssize_t bytes_written = write(stdin_pipe_[1], req_str.c_str(), req_str.size());
-    
-    if (bytes_written != static_cast<ssize_t>(req_str.size())) {
-        LOG_ERROR("Failed to write complete request: ", strerror(errno));
-        throw mcp_exception(error_code::internal_error, "Failed to write to pipe");
-    }
+#if !defined(_WIN32)
+    sigpipe_guard sigpipe;
 #endif
+    std::string error;
+    size_t written = 0;
+    
+    while (written < frame.size()) {
+        // Set when the server goes away, the client stops, or an earlier
+        // write failed and left the stream in the middle of a frame
+        if (!running_) {
+            return "connection closed";
+        }
+        
+#if defined(_WIN32)
+        // Small chunks: a non-blocking write may take nothing at all if it
+        // does not fit in the pipe's buffer
+        const size_t remaining = frame.size() - written;
+        const DWORD chunk = static_cast<DWORD>(remaining < 4096 ? remaining : 4096);
+        DWORD bytes_written = 0;
+        if (!WriteFile(stdin_pipe_[1], frame.data() + written, chunk, &bytes_written, NULL)) {
+            error = std::system_category().message(static_cast<int>(GetLastError()));
+            break;
+        }
+        if (bytes_written == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        written += bytes_written;
+#else
+        const ssize_t bytes_written = write(stdin_pipe_[1], frame.data() + written, frame.size() - written);
+        if (bytes_written >= 0) {
+            written += static_cast<size_t>(bytes_written);
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pollfd writable{stdin_pipe_[1], POLLOUT, 0};
+            poll(&writable, 1, poll_interval_ms);
+        } else if (errno != EINTR) {
+            if (errno == EPIPE) {
+                sigpipe.raised();
+            }
+            error = std::system_category().message(errno);
+            break;
+        }
+#endif
+    }
+    
+    if (!error.empty()) {
+        running_ = false;
+    }
+    return error;
+}
+
+json stdio_client::send_jsonrpc(const request& req) {
+    const std::string frame = req.to_json().dump() + "\n";
+    
+    // Registered before the write: the reply can arrive before it returns
+    std::future<json> response_future;
+    {
+        std::lock_guard<std::mutex> lock(response_mutex_);
+        if (!running_) {
+            throw mcp_exception(error_code::internal_error, "Server process not running");
+        }
+        if (!req.is_notification()) {
+            response_future = pending_requests_[req.id].get_future();
+        }
+        ++active_senders_;
+    }
+    
+    // Whichever way the call ends, forget the request and let a waiting stop
+    // proceed
+    struct call_scope {
+        stdio_client& self;
+        const json& id;
+        
+        ~call_scope() {
+            std::lock_guard<std::mutex> lock(self.response_mutex_);
+            if (!id.is_null()) {
+                self.pending_requests_.erase(id);
+            }
+            if (--self.active_senders_ == 0) {
+                self.senders_cv_.notify_all();
+            }
+        }
+    } scope{*this, req.id};
+    
+    const std::string write_error = write_frame(frame);
+    if (!write_error.empty()) {
+        LOG_ERROR("Failed to write request: ", write_error);
+        throw mcp_exception(error_code::internal_error, "Failed to write to pipe: " + write_error);
+    }
     
     // If this is a notification, no need to wait for a response
     if (req.is_notification()) {
         return json::object();
-    }
-    
-    // Create Promise and Future
-    std::promise<json> response_promise;
-    std::future<json> response_future = response_promise.get_future();
-    
-    {
-        std::lock_guard<std::mutex> lock(response_mutex_);
-        pending_requests_[req.id] = std::move(response_promise);
     }
     
     // Wait for response, set timeout
@@ -839,11 +1058,6 @@ json stdio_client::send_jsonrpc(const request& req) {
         
         return response;
     } else {
-        {
-            std::lock_guard<std::mutex> lock(response_mutex_);
-            pending_requests_.erase(req.id);
-        }
-        
         throw mcp_exception(error_code::internal_error, "Timeout waiting for response");
     }
 }

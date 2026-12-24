@@ -22,6 +22,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <functional>
 #include <atomic>
 #include <condition_variable>
@@ -56,6 +57,10 @@ public:
     
     /**
      * @brief Initialize the connection with the server
+     *
+     * May be called again, after a success or a failure: the current
+     * connection is closed, requests still waiting on it fail, and a new one
+     * is opened.
      * @param client_name The name of the client
      * @param client_version The version of the client
      * @return True if initialization was successful
@@ -178,12 +183,24 @@ private:
     
     // Open SSE connection
     void open_sse_connection();
+
+    // Body of the SSE thread: connect, read, reconnect
+    void run_sse_loop();
     
     // Parse SSE data
     bool parse_sse_data(const char* data, size_t length);
     
     // Close SSE connection
     void close_sse_connection();
+
+    // Forget the message endpoint and fail the requests waiting for a reply
+    void drop_connection_state();
+
+    // Stop waiting for the reply to a request
+    void forget_request(const json& id);
+
+    // Headers set by the user; mutex_ must be held
+    httplib::Headers request_headers() const;
     
     // Send JSON-RPC request
     json send_jsonrpc(const request& req);
@@ -212,6 +229,9 @@ private:
     
     // SSE running status
     std::atomic<bool> sse_running_{false};
+
+    // Set by the SSE thread as its last action; guarded by mutex_
+    bool sse_exited_ = false;
     
     // Authentication token
     std::string auth_token_;
@@ -228,10 +248,17 @@ private:
     // Server capabilities
     json server_capabilities_;
     
-    // Mutex
+    // Serializes initialize() and destruction. Taken before any other lock.
+    std::mutex lifecycle_mutex_;
+
+    // Guards the state above. Never held over network I/O; taken before
+    // response_mutex_ when both are needed.
     mutable std::mutex mutex_;
+
+    // Guards http_client_
+    std::mutex http_mutex_;
     
-    // Condition variable, used to wait for message endpoint setting
+    // Signals changes to the endpoint and to the SSE thread's state
     std::condition_variable endpoint_cv_;
     
     // Request ID to Promise mapping, used for asynchronous waiting for responses

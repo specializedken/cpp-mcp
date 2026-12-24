@@ -2464,6 +2464,327 @@ TEST_F(ServerTest, ToolCallEnforcesCommonJsonSchemaConstraints) {
     EXPECT_EQ(calls.load(), 1);
 }
 
+// std::regex recurses per input byte, so an unbounded string matched against a
+// "pattern" used to overflow the stack and take the whole process down.
+TEST_F(ServerTest, ToolCallRefusesStringTooLongForPatternMatching) {
+    tool patterned;
+    patterned.name = "patterned";
+    patterned.description = "Patterned input";
+    patterned.parameters_schema = {
+        {"type", "object"},
+        {"properties", {
+            {"word", {{"type", "string"}, {"pattern", "^(a|b)*$"}}},
+            {"text", {{"type", "string"}, {"pattern", "^(.|\\n)*$"}}},
+            {"negated", {{"not", {{"pattern", "^b"}}}}},
+            {"one", {{"oneOf", {{{"pattern", "^a"}}, {{"type", "string"}}}}}},
+            {"free", {{"type", "string"}}}
+        }}
+    };
+
+    std::atomic<int> calls{0};
+    srv_->register_tool(patterned,
+        [&calls](const json&, const std::string&) -> json {
+            ++calls;
+            return json::array({{{"type", "text"}, {"text", "ok"}}});
+        });
+
+    auto [sid, _] = mcp_initialize(*cli_);
+    int id = 70;
+    auto call = [&](const json& arguments) {
+        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
+                        {"params", {{"name", "patterned"},
+                                    {"arguments", arguments}}}};
+        return mcp_post(*cli_, "/mcp", request, sid);
+    };
+    auto expect_refused = [&](const char* key, size_t length) {
+        SCOPED_TRACE(std::string(key) + " of " + std::to_string(length));
+        auto res = call({{key, std::string(length, 'a')}});
+        ASSERT_EQ(res["_status"], 200);
+        EXPECT_TRUE(res["_body"]["result"]["isError"]);
+        const auto message =
+            res["_body"]["result"]["content"][0]["text"].get<std::string>();
+        EXPECT_NE(message.find(std::string("arguments.") + key + " is too long"),
+                  std::string::npos) << message;
+    };
+
+    const size_t limit = MCP_MAX_PATTERN_LENGTH;
+
+    expect_refused("word", 200000);
+    expect_refused("word", limit + 1);
+    expect_refused("text", limit + 1);
+    // A refusal must not read as a mismatch, which these two would accept.
+    expect_refused("negated", limit + 1);
+    expect_refused("one", limit + 1);
+    EXPECT_EQ(calls.load(), 0);
+
+    // The server survived, and strings at the limit are still matched.
+    auto at_limit = call({{"word", std::string(limit, 'a')},
+                          {"text", std::string(limit, '\n')}});
+    ASSERT_EQ(at_limit["_status"], 200);
+    EXPECT_FALSE(at_limit["_body"]["result"]["isError"]);
+    EXPECT_EQ(calls.load(), 1);
+
+    auto mismatch = call({{"word", std::string(limit - 1, 'a') + "c"}});
+    EXPECT_TRUE(mismatch["_body"]["result"]["isError"]);
+
+    // Without a pattern there is nothing to protect against.
+    auto unpatterned = call({{"free", std::string(200000, 'a')}});
+    ASSERT_EQ(unpatterned["_status"], 200);
+    EXPECT_FALSE(unpatterned["_body"]["result"]["isError"]);
+    EXPECT_EQ(calls.load(), 2);
+}
+
+// One property of a tool's input schema, a value for it, and the text expected
+// in the refusal (empty when the call is expected to go through).
+struct schema_case {
+    std::string name;
+    json schema;
+    json value;
+    std::string refusal;
+};
+
+static void run_schema_cases(server& srv, httplib::Client& cli,
+                             const std::vector<schema_case>& cases) {
+    tool combined;
+    combined.name = "combined";
+    combined.description = "Schema cases";
+    combined.parameters_schema = {{"type", "object"}, {"properties", json::object()}};
+    for (const auto& c : cases) {
+        combined.parameters_schema["properties"][c.name] = c.schema;
+    }
+    srv.register_tool(combined, [](const json&, const std::string&) -> json {
+        return json::array({{{"type", "text"}, {"text", "ok"}}});
+    });
+
+    auto [sid, _] = mcp_initialize(cli);
+    int id = 100;
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
+                        {"params", {{"name", "combined"},
+                                    {"arguments", {{c.name, c.value}}}}}};
+        auto res = mcp_post(cli, "/mcp", request, sid);
+        ASSERT_EQ(res["_status"], 200);
+        const auto& result = res["_body"]["result"];
+        EXPECT_EQ(result["isError"].get<bool>(), !c.refusal.empty());
+        if (!c.refusal.empty()) {
+            const auto message = result["content"][0]["text"].get<std::string>();
+            EXPECT_NE(message.find(c.refusal), std::string::npos) << message;
+        }
+    }
+}
+
+// A schema that cannot be evaluated is not a mismatch: read as one, "not" turns
+// it into acceptance and "anyOf"/"oneOf" hide it behind another branch.
+TEST_F(ServerTest, ToolCallRefusesUnevaluableSchemaInsideCombinators) {
+    const json ref = {{"$ref", "#/$defs/x"}};
+    const json bad_pattern = {{"pattern", "("}};
+    const json bad_type = {{"type", 5}};
+    const json str = {{"type", "string"}};
+    auto negated = [](const json& s) { return json{{"not", s}}; };
+    auto one_of = [](const json& a, const json& b) {
+        return json{{"oneOf", json::array({a, b})}};
+    };
+    auto any_of = [](const json& a, const json& b) {
+        return json{{"anyOf", json::array({a, b})}};
+    };
+
+    const std::string keyword = "unsupported JSON Schema keyword '$ref'";
+    const std::string pattern = "has invalid pattern schema";
+    const std::string type = "has invalid type schema";
+    const std::vector<schema_case> cases = {
+        {"not_ref", negated(ref), "x", keyword},
+        {"not_pattern", negated(bad_pattern), "x", pattern},
+        {"not_type", negated(bad_type), "x", type},
+        {"not_type_name", negated({{"type", "strin"}}), "x", type},
+        {"not_type_list", negated({{"type", {"strin"}}}), "x", type},
+        {"not_type_empty", negated({{"type", json::array()}}), "x", type},
+        {"not_not_ref", negated(negated(ref)), "x", keyword},
+        {"one_ref", one_of(ref, str), "x", keyword},
+        {"one_pattern", one_of(bad_pattern, str), "x", pattern},
+        {"one_type", one_of(bad_type, str), "x", type},
+        {"any_ref_first", any_of(ref, str), "x", keyword},
+        {"any_ref_last", any_of(str, ref), "x", keyword},
+        {"any_pattern", any_of(str, bad_pattern), "x", pattern},
+        {"any_type", any_of(str, bad_type), "x", type},
+        {"not_schema", negated(5), "x", "has an invalid JSON Schema"},
+        {"not_enum", negated({{"enum", json::array()}}), "x", "has invalid enum schema"},
+        {"not_all_of", negated({{"allOf", 5}}), "x", "has invalid allOf schema"},
+        {"not_any_of", negated({{"anyOf", 5}}), "x", "has invalid anyOf schema"},
+        {"not_one_of", negated({{"oneOf", 5}}), "x", "has invalid oneOf schema"},
+        {"not_length", negated({{"minLength", -1}}), "x", "has invalid minLength schema"},
+        {"not_pattern_kind", negated({{"pattern", 5}}), "x", pattern},
+        {"not_multiple", negated({{"multipleOf", 0}}), 3,
+         "has invalid multipleOf schema"},
+        {"not_required", negated({{"required", 5}}), json::object(),
+         "has invalid required schema"},
+        {"not_required_entry", negated({{"required", {"a", 5}}}), json::object(),
+         "has non-string required property"},
+        {"not_properties", negated({{"properties", 5}}), json::object(),
+         "has invalid properties schema"},
+        {"not_additional", negated({{"additionalProperties", 5}}), json::object(),
+         "has invalid additionalProperties schema"},
+        {"not_unique", negated({{"uniqueItems", 5}}), {1}, "has invalid uniqueItems schema"},
+        {"not_items", negated({{"items", 5}}), {1}, "has an invalid JSON Schema"},
+        // Valid schemas, where a mismatch is still only a mismatch.
+        {"not_matching", negated(str), "x", "matches a forbidden schema"},
+        {"not_mismatching", negated(str), 1, ""},
+        {"not_false", negated(false), "x", ""},
+        {"not_true", negated(true), "x", "matches a forbidden schema"},
+        {"any_false", any_of(false, str), "x", ""},
+        {"one_false", one_of(false, str), "x", ""},
+    };
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
+// A keyword with an unusable value used to be skipped, or only noticed when the
+// value happened to have the type the keyword applies to.
+TEST_F(ServerTest, ToolCallRefusesUnusableKeywordValuesWhateverTheValue) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto bad = [&](const std::string& keyword, const json& setting,
+                   const json& value, std::string refusal = "") {
+        if (refusal.empty()) {
+            refusal = "has invalid " + keyword + " schema";
+        }
+        const json schema = {{keyword, setting}};
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+        cases.push_back({"c" + std::to_string(n++), {{"not", schema}}, value, refusal});
+    };
+
+    for (const char* keyword : {"minimum", "maximum", "exclusiveMinimum",
+                                "exclusiveMaximum", "multipleOf"}) {
+        bad(keyword, "1", 5);
+        bad(keyword, nullptr, "not a number");
+    }
+    // The draft-4 spelling.
+    bad("exclusiveMinimum", true, 5);
+    bad("multipleOf", -2, "x");
+    for (const char* keyword : {"minLength", "maxLength", "minItems", "maxItems",
+                                "minProperties", "maxProperties"}) {
+        bad(keyword, -1, 5);
+        bad(keyword, "1", nullptr);
+    }
+    bad("uniqueItems", 1, "x");
+    bad("required", 5, "x");
+    bad("properties", 5, "x");
+    bad("additionalProperties", 5, "x");
+    bad("pattern", "(", 5);
+    bad("items", 5, "x", "has an invalid JSON Schema");
+    // A mismatch elsewhere in the same schema must not get there first.
+    cases.push_back({"behind_const", {{"not", {{"const", 1}, {"type", 5}}}}, 2,
+                     "has invalid type schema"});
+
+    cases.push_back({"in_range", {{"minimum", 1}, {"maximum", 9},
+                                  {"exclusiveMinimum", 0}, {"exclusiveMaximum", 10},
+                                  {"multipleOf", 0.5}}, 2.5, ""});
+    cases.push_back({"other_type", {{"minimum", 1}, {"minLength", 3.0},
+                                    {"minItems", 1}}, true, ""});
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
+// The MCP specification: 2020-12 when "$schema" is absent, and an error that
+// says so for a dialect the server does not support.
+TEST_F(ServerTest, ToolCallRefusesUnsupportedSchemaDialects) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto add = [&](const json& schema, const json& value, const std::string& refusal) {
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+    };
+    auto dialect = [](const json& uri) {
+        return json{{"$schema", uri}, {"type", "string"}};
+    };
+
+    for (const char* scheme : {"http://", "https://"}) {
+        for (const char* name : {"json-schema.org/draft/2020-12/schema",
+                                 "json-schema.org/draft-07/schema"}) {
+            for (const char* end : {"", "#"}) {
+                add(dialect(std::string(scheme) + name + end), "x", "");
+            }
+        }
+    }
+
+    const std::string refused = "dialect that is not supported: '";
+    for (const std::string uri : {
+             "http://json-schema.org/draft-04/schema#",
+             "http://json-schema.org/draft-06/schema#",
+             "https://json-schema.org/draft/2019-09/schema",
+             "https://json-schema.org/draft/2020-12/schema##",
+             "json-schema.org/draft-07/schema", ""}) {
+        add(dialect(uri), "x", refused + uri + "'");
+        add({{"not", dialect(uri)}}, 1, refused + uri + "'");
+    }
+    add(dialect(std::string(5000, 'a')), "x", refused + std::string(100, 'a') + "...'");
+    // Not valid UTF-8 once cut or as it stands; the reply still has to be.
+    add(dialect(std::string(99, 'a') + "\xc3\xa9"), "x",
+        refused + std::string(99, 'a') + "?...'");
+    add(dialect(5), "x", "has invalid $schema schema");
+
+    // A draft-07 schema of the usual shape.
+    const json draft07 = {
+        {"$schema", "http://json-schema.org/draft-07/schema#"},
+        {"$id", "http://example.com/s"},
+        {"definitions", json::object()},
+        {"type", "object"},
+        {"properties", {{"tags", {{"type", "array"}, {"items", {{"type", "string"}}},
+                                  {"additionalItems", false}}},
+                        {"n", {{"type", "integer"}, {"exclusiveMinimum", 0}}}}},
+        {"required", {"n"}},
+        {"additionalProperties", false}};
+    add(draft07, {{"n", 1}, {"tags", {"a", "b"}}}, "");
+    add(draft07, {{"n", 0}}, "must be greater than the exclusive minimum");
+    add(draft07, {{"n", 1}, {"tags", {1}}}, "must be of type 'string'");
+    // Positional "items" means something else in 2020-12.
+    add({{"$schema", "http://json-schema.org/draft-07/schema#"},
+         {"items", {{{"type", "string"}}}}, {"additionalItems", false}},
+        json::array(), "unsupported array-form 'items'");
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
+TEST_F(ServerTest, ToolCallEnforcesOrRefusesEveryAssertionKeyword) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto add = [&](const json& schema, const json& value, const std::string& refusal) {
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+    };
+
+    for (const char* keyword : {"$recursiveRef", "dependencies", "unevaluatedItems"}) {
+        const json schema = {{keyword, json::object()}};
+        const std::string refusal =
+            std::string("unsupported JSON Schema keyword '") + keyword + "'";
+        add(schema, "x", refusal);
+        add({{"not", schema}}, "x", refusal);
+    }
+
+    const json dependent = {{"dependentRequired", {{"card", {"cvc"}}}}};
+    add(dependent, {{"card", 1}, {"cvc", 2}}, "");
+    add(dependent, {{"cvc", 2}}, "");
+    add(dependent, "not an object", "");
+    add(dependent, {{"card", 1}},
+        "Missing required parameter 'cvc' (required with 'card')");
+    add({{"not", dependent}}, {{"card", 1}}, "");
+    for (const json& bad : {json(5), json{{"a", "b"}}, json{{"a", {1}}}}) {
+        add({{"not", {{"dependentRequired", bad}}}}, json::object(),
+            "has invalid dependentRequired schema");
+    }
+    add({{"minProperties", 1}}, json::object(), "has too few properties");
+    add({{"maxProperties", 0}}, {{"a", 1}}, "has too many properties");
+
+    // Annotations and extensions constrain nothing.
+    add({{"$comment", "c"}, {"$id", "urn:x"}, {"$anchor", "a"}, {"$defs", json::object()},
+         {"definitions", json::object()}, {"title", "t"}, {"description", "d"},
+         {"default", 1}, {"examples", {1}}, {"deprecated", true}, {"readOnly", true},
+         {"writeOnly", true}, {"format", "email"}, {"contentEncoding", "base64"},
+         {"contentMediaType", "text/plain"}, {"contentSchema", json::object()},
+         {"additionalItems", false}, {"x-vendor", "Name"}, {"x-anything", 5}},
+        "x", "");
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
     tool no_args;
     no_args.name = "no_args";
@@ -3145,9 +3466,6 @@ TEST_F(ServerTest, SendProgress) {
 
 // ===========================================================================
 // SSE Client Integration (uses sse_client class)
-// NOTE: sse_client teardown has a known segfault in thread cleanup.
-// These tests are disabled by default until the SSE client is fixed.
-// Run with: --gtest_also_run_disabled_tests
 // ===========================================================================
 
 class SseClientTest : public ::testing::Test {
@@ -3174,8 +3492,7 @@ protected:
                                  {"text", "Hi " + args.value("name", "world")}}});
         });
 
-        srv_->start(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_TRUE(srv_->start(false));
 
         std::string url = "http://127.0.0.1:" + std::to_string(port_);
         client_ = std::make_unique<sse_client>(url);
@@ -3192,25 +3509,25 @@ protected:
     std::unique_ptr<sse_client> client_;
 };
 
-TEST_F(SseClientTest, DISABLED_InitializeAndPing) {
+TEST_F(SseClientTest, InitializeAndPing) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     EXPECT_TRUE(client_->ping());
 }
 
-TEST_F(SseClientTest, DISABLED_GetTools) {
+TEST_F(SseClientTest, GetTools) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     auto tools = client_->get_tools();
     ASSERT_EQ(tools.size(), 1);
     EXPECT_EQ(tools[0].name, "greet");
 }
 
-TEST_F(SseClientTest, DISABLED_CallTool) {
+TEST_F(SseClientTest, CallTool) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json result = client_->call_tool("greet", {{"name", "Alice"}});
     EXPECT_EQ(result["content"][0]["text"], "Hi Alice");
 }
 
-TEST_F(SseClientTest, DISABLED_ServerCapabilities) {
+TEST_F(SseClientTest, ServerCapabilities) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json caps = client_->get_server_capabilities();
     EXPECT_TRUE(caps.contains("tools"));

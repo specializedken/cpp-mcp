@@ -32,7 +32,9 @@ set(TEST_SOURCES
     mcp_listen_http_test.cpp
     mcp_listen_stdio_test.cpp
     mcp_stdio_stall_test.cpp
+    mcp_stdio_client_test.cpp
     mcp_mrtr_test.cpp
+    mcp_sse_client_test.cpp
 )
 
 # Create test executable
@@ -55,6 +57,14 @@ endif()
 # If OpenSSL is found, link OpenSSL libraries
 if(OPENSSL_FOUND)
     target_link_libraries(${TEST_PROJECT_NAME} PRIVATE ${OPENSSL_LIBRARIES})
+endif()
+
+# The server processes the stdio client tests spawn (POSIX only, like them)
+if(NOT WIN32)
+    add_executable(mcp_stdio_client_test_child stdio_client_test_child.cpp)
+    add_dependencies(${TEST_PROJECT_NAME} mcp_stdio_client_test_child)
+    target_compile_definitions(${TEST_PROJECT_NAME} PRIVATE
+        MCP_STDIO_TEST_CHILD="$<TARGET_FILE:mcp_stdio_client_test_child>")
 endif()
 
 enable_testing()

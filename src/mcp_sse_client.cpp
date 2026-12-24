@@ -11,6 +11,16 @@
 
 namespace mcp {
 
+namespace {
+
+void apply_timeouts(httplib::Client& client, int connect_seconds, int io_seconds) {
+    client.set_connection_timeout(connect_seconds, 0);
+    client.set_read_timeout(io_seconds, 0);
+    client.set_write_timeout(io_seconds, 0);
+}
+
+} // namespace
+
 sse_client::sse_client(const std::string& scheme_host_port, const std::string& sse_endpoint, bool validate_certificates,
     const std::string& ca_cert_path)
     : scheme_host_port_(scheme_host_port), sse_endpoint_(sse_endpoint) {
@@ -18,6 +28,7 @@ sse_client::sse_client(const std::string& scheme_host_port, const std::string& s
 }
 
 sse_client::~sse_client() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     close_sse_connection();
 }
 
@@ -25,14 +36,6 @@ sse_client::~sse_client() {
 void sse_client::init_client(const std::string& scheme_host_port, bool validate_certificates, const std::string& ca_cert_path) {
     http_client_ = std::make_unique<httplib::Client>(scheme_host_port.c_str());
     sse_client_ = std::make_unique<httplib::Client>(scheme_host_port.c_str());
-
-    http_client_->set_connection_timeout(timeout_seconds_, 0);
-    http_client_->set_read_timeout(timeout_seconds_, 0);
-    http_client_->set_write_timeout(timeout_seconds_, 0);
-
-    sse_client_->set_connection_timeout(timeout_seconds_ * 2, 0);
-    sse_client_->set_read_timeout(timeout_seconds_, 0);
-    sse_client_->set_write_timeout(timeout_seconds_, 0);
 
     #ifdef MCP_SSL
     http_client_->enable_server_certificate_verification(validate_certificates);
@@ -46,10 +49,21 @@ void sse_client::init_client(const std::string& scheme_host_port, bool validate_
 
 bool sse_client::initialize(const std::string& client_name, const std::string& client_version) {
     LOG_INFO("Initializing MCP client...");
-    
+
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    // A previous connection, or a failed attempt, is torn down first.
+    close_sse_connection();
+
+    json capabilities;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        capabilities = capabilities_;
+        server_capabilities_ = nullptr;
+    }
+
     request req = request::create("initialize", {
         {"protocolVersion", MCP_VERSION},
-        {"capabilities", capabilities_},
+        {"capabilities", capabilities},
         {"clientInfo", {
             {"name", client_name},
             {"version", client_version}
@@ -94,7 +108,10 @@ bool sse_client::initialize(const std::string& client_name, const std::string& c
 
         json result = send_jsonrpc(req);
         
-        server_capabilities_ = result["capabilities"];
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            server_capabilities_ = result["capabilities"];
+        }
         
         request notification = request::create_notification("initialized");
         send_jsonrpc(notification);
@@ -123,36 +140,24 @@ void sse_client::set_auth_token(const std::string& token) {
         std::lock_guard<std::mutex> lock(mutex_);
         auth_token_ = token;
     }
-    set_header("Authorization", "Bearer " + auth_token_);
+    set_header("Authorization", "Bearer " + token);
 }
 
 void sse_client::set_header(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Sent with each request from here on, including SSE reconnects. The
+    // HTTP clients are not touched: another thread may be using them.
     default_headers_[key] = value;
-    
-    if (http_client_) {
-        http_client_->set_default_headers({{key, value}});
-    }
-    if (sse_client_) {
-        sse_client_->set_default_headers({{key, value}});
-    }
+}
+
+httplib::Headers sse_client::request_headers() const {
+    return httplib::Headers(default_headers_.begin(), default_headers_.end());
 }
 
 void sse_client::set_timeout(int timeout_seconds) {
+    // Applied before the next POST and the next SSE connection attempt.
     std::lock_guard<std::mutex> lock(mutex_);
     timeout_seconds_ = timeout_seconds;
-
-    if (http_client_) {
-        http_client_->set_connection_timeout(timeout_seconds_, 0);
-        http_client_->set_read_timeout(timeout_seconds_, 0);
-        http_client_->set_write_timeout(timeout_seconds_, 0);
-    }
-
-    if (sse_client_) {
-        sse_client_->set_connection_timeout(timeout_seconds_ * 2, 0);
-        sse_client_->set_read_timeout(timeout_seconds_, 0);
-        sse_client_->set_write_timeout(timeout_seconds_, 0);
-    }
 }
 
 void sse_client::set_capabilities(const json& capabilities) {
@@ -178,6 +183,7 @@ void sse_client::send_notification(const std::string& method, const json& params
 }
 
 json sse_client::get_server_capabilities() {
+    std::lock_guard<std::mutex> lock(mutex_);
     return server_capabilities_;
 }
 
@@ -234,6 +240,7 @@ std::vector<tool> sse_client::get_tools() {
 }
 
 json sse_client::get_capabilities() {
+    std::lock_guard<std::mutex> lock(mutex_);
     return capabilities_;
 }
 
@@ -262,92 +269,131 @@ json sse_client::list_resource_templates() {
 }
 
 void sse_client::open_sse_connection() {
-    sse_running_ = true;
-    
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        sse_running_ = true;
+        sse_exited_ = false;
         msg_endpoint_.clear();
-        endpoint_cv_.notify_all();
     }
     
     std::string connection_info = "Base URL: " + scheme_host_port_ + ", SSE Endpoint: " + sse_endpoint_;    
     LOG_INFO("Attempting to establish SSE connection: ", connection_info);
     
-    sse_thread_ = std::make_unique<std::thread>([this]() {
-        int retry_count = 0;
-        const int max_retries = 5;
-        const int retry_delay_base = 1000;
-        
-        while (sse_running_) {
-            try {
-                LOG_INFO("SSE thread: Attempting to connect to ", sse_endpoint_);
-                
-                std::string buffer;
-                auto res = sse_client_->Get(sse_endpoint_, 
-                    [&,this](const char *data, size_t data_length) {
-                        buffer.append(data, data_length);
-                        
-                        // Normalize CRLF to LF
-                        size_t crlf_pos = buffer.find("\r\n");
-                        while (crlf_pos != std::string::npos) {
-                            buffer.replace(crlf_pos, 2, "\n");
-                            crlf_pos = buffer.find("\r\n", crlf_pos + 1);
-                        }
-                        
-                        // Process complete events in buffer
-                        size_t start_pos = 0;
-                        while ((start_pos = buffer.find("\n\n", start_pos)) != std::string::npos) {
-                            size_t end_pos = start_pos + 2;
-                            std::string event = buffer.substr(0, start_pos);
-                            buffer.erase(0, end_pos);
-                            start_pos = 0;
-                            
-                            if (!parse_sse_data(event.data(), event.size())) {
-                                LOG_ERROR("SSE thread: Failed to parse event");
-                            }
-                        }
-                        
-                        return sse_running_.load();
-                    });
-                
-                if (!res || res->status / 100 != 2) {
-                    std::string error_msg = "SSE connection failed: ";
-                    error_msg += httplib::to_string(res.error());
-                    throw std::runtime_error(error_msg);
-                }
-                
-                retry_count = 0;
-                LOG_INFO("SSE thread: Connection successful");
-            } catch (const std::exception& e) {                
-                if (!sse_running_) {
-                    LOG_INFO("SSE connection actively closed, no retry needed");
-                    break;
-                }
-                
-                if (++retry_count > max_retries) {
-                    LOG_ERROR("Maximum retry count reached, stopping SSE connection attempts");
-                    break;
-                }
+    sse_thread_ = std::make_unique<std::thread>([this]() { run_sse_loop(); });
+}
 
-                LOG_ERROR("SSE connection error: ", e.what());
-                
-                int delay = retry_delay_base * (1 << (retry_count - 1));
-                LOG_INFO("Will retry in ", delay, " ms (attempt ", retry_count, "/", max_retries, ")");
-                
-                const int check_interval = 100;
-                for (int waited = 0; waited < delay && sse_running_; waited += check_interval) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(check_interval));
-                }
-                
-                if (!sse_running_) {
-                    LOG_INFO("SSE connection actively closed during retry wait, stopping retry");
-                    break;
-                }
+void sse_client::run_sse_loop() {
+    int retry_count = 0;
+    const int max_retries = 5;
+    const int retry_delay_base = 1000;
+    
+    while (sse_running_) {
+        try {
+            LOG_INFO("SSE thread: Attempting to connect to ", sse_endpoint_);
+            
+            httplib::Headers headers;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                headers = request_headers();
+                apply_timeouts(*sse_client_, timeout_seconds_ * 2, timeout_seconds_);
+            }
+
+            std::string buffer;
+            auto res = sse_client_->Get(sse_endpoint_, headers,
+                [&,this](const char *data, size_t data_length) {
+                    buffer.append(data, data_length);
+                    
+                    // Normalize CRLF to LF
+                    size_t crlf_pos = buffer.find("\r\n");
+                    while (crlf_pos != std::string::npos) {
+                        buffer.replace(crlf_pos, 2, "\n");
+                        crlf_pos = buffer.find("\r\n", crlf_pos + 1);
+                    }
+                    
+                    // Process complete events in buffer
+                    size_t start_pos = 0;
+                    while ((start_pos = buffer.find("\n\n", start_pos)) != std::string::npos) {
+                        size_t end_pos = start_pos + 2;
+                        std::string event = buffer.substr(0, start_pos);
+                        buffer.erase(0, end_pos);
+                        start_pos = 0;
+                        
+                        if (!parse_sse_data(event.data(), event.size())) {
+                            LOG_ERROR("SSE thread: Failed to parse event");
+                        }
+                    }
+                    
+                    return sse_running_.load();
+                });
+            
+            if (!res || res->status / 100 != 2) {
+                std::string error_msg = "SSE connection failed: ";
+                error_msg += httplib::to_string(res.error());
+                throw std::runtime_error(error_msg);
+            }
+            
+            retry_count = 0;
+            LOG_INFO("SSE thread: Connection successful");
+        } catch (const std::exception& e) {                
+            if (!sse_running_) {
+                LOG_INFO("SSE connection actively closed, no retry needed");
+                break;
+            }
+            
+            if (++retry_count > max_retries) {
+                LOG_ERROR("Maximum retry count reached, stopping SSE connection attempts");
+                break;
+            }
+
+            LOG_ERROR("SSE connection error: ", e.what());
+            
+            int delay = retry_delay_base * (1 << (retry_count - 1));
+            LOG_INFO("Will retry in ", delay, " ms (attempt ", retry_count, "/", max_retries, ")");
+            
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                endpoint_cv_.wait_for(lock, std::chrono::milliseconds(delay),
+                                      [this]() { return !sse_running_; });
+            }
+            
+            if (!sse_running_) {
+                LOG_INFO("SSE connection actively closed during retry wait, stopping retry");
+                break;
             }
         }
-        
-        LOG_INFO("SSE thread: Exiting");
-    });
+    }
+    
+    LOG_INFO("SSE thread: Exiting");
+    // Nothing can be answered any more, whether we were closed or gave up.
+    sse_running_ = false;
+    drop_connection_state();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sse_exited_ = true;
+    }
+    endpoint_cv_.notify_all();
+}
+
+void sse_client::drop_connection_state() {
+    // The endpoint goes first: send_jsonrpc() registers a request only while
+    // one is set, so none can be added after the sweep below.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        msg_endpoint_.clear();
+    }
+    endpoint_cv_.notify_all();
+
+    std::lock_guard<std::mutex> lock(response_mutex_);
+    for (auto& [id, promise] : pending_requests_) {
+        promise.set_exception(std::make_exception_ptr(
+            mcp_exception(error_code::internal_error, "SSE connection closed")));
+    }
+    pending_requests_.clear();
+}
+
+void sse_client::forget_request(const json& id) {
+    std::lock_guard<std::mutex> lock(response_mutex_);
+    pending_requests_.erase(id);
 }
 
 bool sse_client::parse_sse_data(const char* data, size_t length) {
@@ -395,7 +441,10 @@ bool sse_client::parse_sse_data(const char* data, size_t length) {
             try {
                 json response = json::parse(data_content);
                 
-                if (response.contains("jsonrpc") && response.contains("id") && !response["id"].is_null()) {
+                if (response.contains("method")) {
+                    // A request or notification from the server: not supported.
+                    LOG_INFO("Ignoring server message: ", response["method"].dump());
+                } else if (response.contains("jsonrpc") && response.contains("id") && !response["id"].is_null()) {
                     json id = response["id"];
                     
                     std::lock_guard<std::mutex> lock(response_mutex_);
@@ -435,68 +484,73 @@ bool sse_client::parse_sse_data(const char* data, size_t length) {
 }
 
 void sse_client::close_sse_connection() {
-    if (!sse_running_) {
-        LOG_INFO("SSE connection already closed");
+    // Caller holds lifecycle_mutex_.
+    if (!sse_thread_) {
         return;
     }
 
-    LOG_INFO("Actively closing SSE connection (normal exit flow)...");
-
-    sse_running_ = false;
-
-    // Forcibly abort any in-flight Get() in the SSE thread so it can observe
-    // sse_running_ = false and exit immediately. Without this, the thread
-    // blocks inside httplib::Client::Get until the server sends data or the
-    // read timeout fires.
-    if (sse_client_) {
-        try {
-            sse_client_->stop();
-        } catch (...) {
-            // Best effort — keep going even if stop() throws
-        }
-    }
-
-    // Never detach: a detached thread can run past our destructor and access
-    // freed members (segfault). Always wait for the thread to exit.
-    if (sse_thread_ && sse_thread_->joinable()) {
-        LOG_INFO("Waiting for SSE thread to end...");
-        try {
-            sse_thread_->join();
-            LOG_INFO("SSE thread successfully ended");
-        } catch (const std::exception& e) {
-            LOG_ERROR("Error waiting for SSE thread: ", e.what());
-        }
-    }
-
+    LOG_INFO("Closing SSE connection...");
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        msg_endpoint_.clear();
+        std::unique_lock<std::mutex> lock(mutex_);
+        sse_running_ = false;
         endpoint_cv_.notify_all();
+
+        // stop() only aborts a request that has already started, and the thread
+        // may be just about to start one, so repeat until it has left its loop.
+        while (!sse_exited_) {
+            lock.unlock();
+            sse_client_->stop();
+            lock.lock();
+            endpoint_cv_.wait_for(lock, std::chrono::milliseconds(10),
+                                  [this]() { return sse_exited_; });
+        }
     }
 
-    LOG_INFO("SSE connection successfully closed (normal exit flow)");
+    // Never detach: the thread uses our members.
+    sse_thread_->join();
+    sse_thread_.reset();
+    LOG_INFO("SSE connection closed");
 }
 
 json sse_client::send_jsonrpc(const request& req) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (msg_endpoint_.empty()) {
-        throw mcp_exception(error_code::internal_error, "Message endpoint not set, SSE connection may not be established");
-    }
-    
-    json req_json = req.to_json();
-    std::string req_body = req_json.dump();
-    
+    const std::string req_body = req.to_json().dump();
+
+    std::string endpoint;
     httplib::Headers headers;
-    headers.emplace("Content-Type", "application/json");
-    headers.emplace("Accept", "application/json, text/event-stream");
-    
-    for (const auto& [key, value] : default_headers_) {
-        headers.emplace(key, value);
+    int timeout_seconds = 0;
+    std::future<json> response_future;
+
+    // mutex_ is not held over the network: the SSE thread needs it to deliver
+    // a new endpoint, and closing the connection needs it to fail this request.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (msg_endpoint_.empty()) {
+            throw mcp_exception(error_code::internal_error, "Message endpoint not set, SSE connection may not be established");
+        }
+        endpoint = msg_endpoint_;
+        timeout_seconds = timeout_seconds_;
+
+        headers.emplace("Content-Type", "application/json");
+        headers.emplace("Accept", "application/json, text/event-stream");
+        for (const auto& header : request_headers()) {
+            headers.insert(header);
+        }
+
+        if (!req.is_notification()) {
+            std::lock_guard<std::mutex> response_lock(response_mutex_);
+            response_future = pending_requests_[req.id].get_future();
+        }
     }
-    
+
+    const auto post = [&]() {
+        std::lock_guard<std::mutex> lock(http_mutex_);
+        apply_timeouts(*http_client_, timeout_seconds, timeout_seconds);
+        return http_client_->Post(endpoint, headers, req_body, "application/json");
+    };
+
     if (req.is_notification()) {
-        auto result = http_client_->Post(msg_endpoint_, headers, req_body, "application/json");
+        auto result = post();
         
         if (!result) {
             auto err = result.error();
@@ -508,24 +562,13 @@ json sse_client::send_jsonrpc(const request& req) {
         return json::object();
     }
     
-    std::promise<json> response_promise;
-    std::future<json> response_future = response_promise.get_future();
-    
-    {
-        std::lock_guard<std::mutex> response_lock(response_mutex_);
-        pending_requests_[req.id] = std::move(response_promise);
-    }
-    
-    auto result = http_client_->Post(msg_endpoint_, headers, req_body, "application/json");
+    auto result = post();
     
     if (!result) {
         auto err = result.error();
         std::string error_msg = httplib::to_string(err);
         
-        {
-            std::lock_guard<std::mutex> response_lock(response_mutex_);
-            pending_requests_.erase(req.id);
-        }
+        forget_request(req.id);
         
         LOG_ERROR("JSON-RPC request failed: ", error_msg);
         throw mcp_exception(error_code::internal_error, error_msg);
@@ -535,10 +578,7 @@ json sse_client::send_jsonrpc(const request& req) {
         try {
             json res_json = json::parse(result->body);
             
-            {
-                std::lock_guard<std::mutex> response_lock(response_mutex_);
-                pending_requests_.erase(req.id);
-            }
+            forget_request(req.id);
             
             if (res_json.contains("error")) {
                 int code = res_json["error"]["code"];
@@ -553,16 +593,13 @@ json sse_client::send_jsonrpc(const request& req) {
                 return json::object();
             }
         } catch (const json::exception& e) {
-            {
-                std::lock_guard<std::mutex> response_lock(response_mutex_);
-                pending_requests_.erase(req.id);
-            }
+            forget_request(req.id);
             
             throw mcp_exception(error_code::parse_error, 
                             "Failed to parse JSON-RPC response: " + std::string(e.what()));
         }
     } else {
-        const auto timeout = std::chrono::seconds(timeout_seconds_);
+        const auto timeout = std::chrono::seconds(timeout_seconds);
         
         auto status = response_future.wait_for(timeout);
         
@@ -581,10 +618,7 @@ json sse_client::send_jsonrpc(const request& req) {
             
             return response;
         } else {
-            {
-                std::lock_guard<std::mutex> response_lock(response_mutex_);
-                pending_requests_.erase(req.id);
-            }
+            forget_request(req.id);
             
             throw mcp_exception(error_code::internal_error, "Timeout waiting for SSE response");
         }

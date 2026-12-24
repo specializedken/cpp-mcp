@@ -1,19 +1,25 @@
 # MCP Protocol Framework
 
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io/specification/2025-11-25) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol, conforming to the **2025-11-25** protocol specification (also negotiates 2025-06-18 and 2025-03-26 with older clients).
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io/specification/2025-11-25) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol in C++17.
+
+The server implements the [**2026-07-28**](https://modelcontextprotocol.io/specification/2026-07-28/) revision and, side by side in the same process, **2025-11-25**, 2025-06-18 and 2025-03-26 for clients that start with `initialize` (see [Protocol Eras](#protocol-eras-and-serverdiscover)). The two client classes speak the older revisions only (see [Client Usage](#client-usage)).
 
 ## Core Features
 
 - **JSON-RPC 2.0 Communication**: Request/response communication based on JSON-RPC 2.0 standard
-- **Dual Transport**: Streamable HTTP (`POST/GET/DELETE /mcp`) by default, legacy HTTP+SSE on request (`enable_legacy_sse_transport`)
+- **Two Protocol Eras**: Stateless 2026-07-28 requests and `initialize`-based sessions, on the same endpoint or pipe
+- **Transports**: Streamable HTTP (`/mcp`), stdio (`start_stdio()`), and the deprecated HTTP+SSE on request (`enable_legacy_sse_transport`)
 - **Tools**: Register and call tools with fail-closed validation for common JSON Schema constraints
 - **Resources**: Static resources, file resources, and URI template-based dynamic resources
 - **Prompts**: Server-defined prompt templates with typed arguments
 - **Logging**: Structured log delivery to clients with per-session severity filtering
 - **Progress & Cancellation**: Progress notifications for long-running operations and request cancellation
+- **Streamed Replies**: Progress and log messages on the reply of the request they belong to
+- **Change Notifications**: `subscriptions/listen` for tool, prompt and resource changes (2026-07-28)
+- **Asking the Client for Input**: Elicitation, sampling and roots from inside a handler (2026-07-28)
 - **Session Management**: Configurable session limits, inactive session timeout, and SSE keepalive
 - **Public HTTP Hardening**: Bearer-token authorization hook, Origin and Host allowlisting, bounded request bodies, bounded queues, and sanitized error responses
-- **Pagination**: Cursor-based pagination for `tools/list`, `resources/list`, and `prompts/list`
+- **Pagination**: Cursor-based pagination for `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list`
 - **SSL/TLS**: Optional OpenSSL support for HTTPS servers and clients
 
 ## How to Build
@@ -45,8 +51,9 @@ cmake --build build
 | `MCP_MAX_SESSIONS` | `64` | Maximum concurrent sessions (0 = unlimited) |
 | `MCP_SESSION_TIMEOUT` | `300` | Inactive session timeout in seconds (0 = disabled) |
 | `MCP_SSE_KEEPALIVE_MS` | `30000` | SSE keepalive probe interval in milliseconds |
+| `MCP_MAX_PATTERN_LENGTH` | `1024` | Longest string, in bytes, matched against a tool schema's `pattern` |
 
-These can be overridden at build time (e.g. `-DMCP_MAX_SESSIONS=50`) or at runtime via the `server::configuration` struct.
+These can be overridden at build time (e.g. `-DMCP_MAX_SESSIONS=50`). The session settings can also be set at runtime via the `server::configuration` struct.
 
 ### Using as a Subdirectory
 
@@ -58,20 +65,26 @@ add_subdirectory(external/cpp-mcp)
 target_link_libraries(my_app PRIVATE mcp)
 ```
 
+If you compile the sources with your own build system instead, add every `src/*.cpp` file and put `include/` and `common/` on the include path. The tuning macros have defaults in the headers, but a value you set must be the same for the library and the code that uses it.
+
 ## Components
 
 ### Server (`mcp_server.h`)
 
-The server supports two transports simultaneously:
+A server runs over HTTP (`start()`) or over stdio (`start_stdio()`), not both at once:
 
-- **Streamable HTTP** (2025-03-26 onward): `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
+- **Streamable HTTP, 2026-07-28**: `POST /mcp` only. Every request stands on its own: no `initialize`, no session. See [Modern Streamable HTTP](#modern-streamable-http-2026-07-28).
+- **Streamable HTTP, 2025-03-26 to 2025-11-25**: `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
+- **Stdio**: newline-delimited JSON-RPC over stdin and stdout, for hosts that launch the server. Both eras. See [Stdio transport](#stdio-transport).
 - **Legacy HTTP+SSE** (2024-11-05): `GET /sse` opens an SSE stream that delivers an endpoint URL, then `POST /message?session_id=...` for JSON-RPC messages. Off by default; set `enable_legacy_sse_transport = true` to serve it.
 
 ### Client (`mcp_sse_client.h`, `mcp_stdio_client.h`)
 
 Two client implementations:
-- **SSE Client**: Connects to HTTP+SSE servers
+- **SSE Client**: Connects to servers over the deprecated HTTP+SSE transport (2024-11-05)
 - **Stdio Client**: Launches a subprocess and communicates over stdin/stdout
+
+Both use the `initialize` handshake. There is no Streamable HTTP client and no 2026-07-28 client yet.
 
 ### Message Processing (`mcp_message.h`)
 
@@ -123,7 +136,7 @@ mcp::server::configuration conf;
 conf.host = "0.0.0.0";
 conf.port = 8080;
 conf.max_sessions = 20;        // Override default
-conf.session_timeout = 60;     // 60s idle timeout
+conf.session_timeout = 60;     // 60s idle timeout (see below)
 conf.allowed_origins = {"http://localhost:3000"};  // exact Origin allowlist
 conf.allowed_hosts = {"api.example.com"};          // exact Host allowlist
 conf.max_request_body_size = 1024 * 1024;
@@ -141,9 +154,15 @@ srv.set_capabilities({
     {"tools", {{"listChanged", true}}},
     {"resources", {{"subscribe", true}}},
     {"prompts", {{"listChanged", true}}},
-    {"logging", json::object()}
+    {"logging", mcp::json::object()}
 });
 ```
+
+`session_timeout` counts idle time only. A session with a request in flight,
+including one still waiting for a pool thread, never expires, and its idle time
+restarts when the last request ends. A handler that never returns therefore
+keeps its session, and its `max_sessions` slot, until the client sends `DELETE`
+or the server stops; long handlers should poll `is_cancelled()`.
 
 ### Origin and Host rules
 
@@ -212,7 +231,13 @@ The server binds each session to the credentials that created it: later requests
 
 `max_queued_http_requests` bounds memory during overload. cpp-httplib closes newly accepted sockets once this queue is full, so clients may observe a connection reset rather than an HTTP 503 response. Set it to `0` only when an upstream proxy provides a suitable connection/backpressure limit.
 
-Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
+Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, `minProperties`/`maxProperties`, `dependentRequired`, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`.
+
+Two dialects are supported, chosen by `$schema`: 2020-12 (`https://json-schema.org/draft/2020-12/schema`, also assumed when `$schema` is absent) and draft-07 (`http://json-schema.org/draft-07/schema`), each with `http` or `https` and with or without a trailing `#`. Any other dialect is a tool error that names it. Neither is implemented in full. These keywords are not supported: `$ref`, `$dynamicRef`, `$recursiveRef`, `if`/`then`/`else`, `contains`/`minContains`/`maxContains`, `prefixItems`, `patternProperties`, `propertyNames`, `dependentSchemas`, draft-07 `dependencies`, `unevaluatedItems`, `unevaluatedProperties`, and the array form of `items`. Annotations (`title`, `default`, `examples`, `format` and the like) and `x-` extensions are ignored.
+
+A schema that uses an unsupported keyword, or is invalid (an unknown `type` name, a non-numeric `minimum`, a `pattern` that does not compile, and so on), fails closed with a tool error when the call reaches it. This holds inside `not`, `anyOf` and `oneOf` too: an `anyOf` with a branch that cannot be evaluated is refused even if another branch matches. Applications needing full JSON Schema support should validate with a dedicated schema library in the tool handler.
+
+A string checked against `pattern` may be at most `MCP_MAX_PATTERN_LENGTH` bytes (1024 by default); a longer one is a validation error, even inside `not` or `oneOf`. The limit exists because `std::regex` can recurse for every byte it matches, and overflowing the stack kills the server. Strings without a `pattern` are not affected. Before raising the limit, check your patterns against your threads' stack size: each level of grouping costs more stack per byte, and sanitizer builds cost several times more. The limit does not protect against patterns that backtrack exponentially, so avoid those.
 
 ### Concurrency cap and socket timeouts
 
@@ -233,7 +258,7 @@ srv.start_stdio();  // blocks until stdin closes or stop() is called
 `start_stdio()` reads newline-delimited JSON-RPC from stdin and writes replies to stdout. It returns when the input closes (EOF): every frame read so far is then processed and its reply written, so the half-close pattern (write, close stdin, read the answers) works. When `stop()` is called from another thread it returns promptly instead: queued-but-unstarted requests are dropped without answering, while running handlers finish and their replies still reach the wire. If the client has stopped reading stdout, `stop()` gives up on it after one second without progress and drops what is unwritten, so the last line may be cut short. A `start_stdio(in_fd, out_fd)` overload runs the same transport over explicit descriptors; the caller keeps ownership of both. See `examples/stdio_server_example.cpp`.
 
 - **stdout is the protocol pipe.** Only MCP messages are ever written there. The logger writes to stderr; keep all logging there, because anything else on stdout corrupts the pipe and crashes the client.
-- **SIGPIPE is the host's responsibility.** Ignore it or handle `EPIPE`; the library never installs signal handlers. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
+- **SIGPIPE must be ignored or handled by the host.** The library's own code installs no signal handler, but on POSIX systems the bundled cpp-httplib sets SIGPIPE to ignored for the whole process when an `mcp::server` is created. If you change that afterwards, handle `EPIPE` yourself. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
 - **Validation matches the HTTP transports exactly** (the same `parse_jsonrpc_message` path): a malformed envelope gets the same JSON-RPC error HTTP would give — typically `-32600`, with its safe id preserved (null when the id itself is invalid; invalid `params` gives `-32602`) — broken JSON gets `-32700` with a null id, and the reader recovers and keeps serving. Notifications draw no response; client responses (a `result`/`error` without a `method`) are accepted and ignored.
 - **Requests are dispatched to the thread pool**, and replies go out as they become ready, not necessarily in request order. When the queue is full, the request is answered immediately with `-32603 "Server busy"` (the HTTP path answers `503 {"error":"Server busy"}` — a status stdio cannot express). Notifications are processed inline on the reading thread, so a slow notification handler delays reading, exactly as it delays the next request on an HTTP connection.
 - **Frame limits apply:** a line longer than `max_request_body_size` is discarded whole and answered with `-32600 "Payload too large"` (null id), keeping the next frame aligned; a frame nested deeper than `max_json_depth` is refused before parsing.
@@ -262,6 +287,10 @@ The secure defaults described below differ from earlier versions. If you upgrade
 - **An empty `allowed_origins` is no longer permissive.** Browsers talking to a loopback-bound server may still use loopback page Origins; every other Origin is refused unless listed. Restore the old behaviour with `allowed_origins = {"*"}`.
 - **`allowed_hosts` is new.** On a loopback bind it accepts only loopback Host names by default; on any other bind it is not checked. Set it explicitly for public deployments, or restore the old behaviour with `allowed_hosts = {"*"}`.
 - **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
+- **Long strings are refused where a `pattern` applies.** A tool argument longer than `MCP_MAX_PATTERN_LENGTH` (1024 bytes) that the input schema checks with `pattern` is now a validation error. Raise the limit at build time only as far as your thread stacks allow.
+- **Schemas that cannot be evaluated always refuse the call.** An unsupported keyword or an invalid schema used to count as a mismatch, so `not` accepted the value and `anyOf`/`oneOf` could pass on another branch. The call is now a tool error, even for an `anyOf` whose other branch matches. Unknown `type` names count as invalid.
+- **`HEAD` on `/mcp` and `/sse` gets 405.** It used to be handled as a `GET`: on `/sse` it held a session slot, and on `/mcp` it cut off the session's live stream.
+- **Tool schemas are read more strictly.** These used to be ignored and are now tool errors at call time: a `$schema` naming a dialect other than 2020-12 or draft-07; a non-numeric `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` or `multipleOf` (draft-4's `"exclusiveMinimum": true` included); and `dependencies`, `unevaluatedItems` and `$recursiveRef`. `dependentRequired`, also ignored before, is now enforced. A bad keyword value is refused even when the argument's type means the keyword does not apply.
 - **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
 - **Sessions are bound to the credentials that created them.** With an auth handler configured, a request that names a session must present matching credentials; requests with other credentials are answered exactly like requests for unknown sessions (404, or an accepted 202 for legacy pings). The simple boolean handler from `set_auth_handler()` binds the literal token string, so a refreshed token no longer authorizes the session it replaced; use `set_detailed_auth_handler()` and return `auth_result::allow(principal)` to bind sessions to a stable principal instead.
 - **A handler can no longer set `resultType: "input_required"` itself.** A 2026-07-28 request whose handler returns it is answered `-32603`; throw `mcp::input_required` instead (see [Asking the client for input](#asking-the-client-for-input-2026-07-28)).
@@ -295,9 +324,9 @@ srv.register_tool(echo, [&srv](const mcp::json& args, const mcp::request_context
 ```
 
 Prefer this form for new code. MCP 2026-07-28 drops protocol-level sessions and
-moves the same facts into per-request `_meta`; handlers written against
-`request_context` will not need to change when that path is added, while
-`(params, session_id)` handlers stay supported as adapters.
+moves the same facts into per-request `_meta`, so a handler written against
+`request_context` serves both eras unchanged. `(params, session_id)` handlers
+stay supported as adapters.
 
 When a detailed auth handler is configured, the context also carries the
 session's `principal` — the identity reported at bind time — and it stays
@@ -341,15 +370,15 @@ Log levels follow syslog severity: `debug`, `info`, `notice`, `warning`, `error`
 For long-running tool handlers, report progress back to the client:
 
 ```cpp
-srv.register_tool(long_tool, [&srv](const mcp::json& args, const std::string& session_id) -> mcp::json {
-    auto token = args.value("_meta", mcp::json::object()).value("progressToken", mcp::json(nullptr));
+srv.register_tool(long_tool, [&srv](const mcp::json& args, const mcp::request_context& ctx) -> mcp::json {
+    const auto token = ctx.meta.value("progressToken", mcp::json());
 
     for (int i = 0; i < 100; i++) {
-        if (srv.is_cancelled(request_id, session_id)) {
+        if (srv.is_cancelled(ctx)) {
             return mcp::json::array({{{"type", "text"}, {"text", "Cancelled"}}});
         }
         if (!token.is_null()) {
-            srv.send_progress(session_id, token, i, 100, "Step " + std::to_string(i));
+            srv.send_progress(ctx, token, i, 100, "Step " + std::to_string(i));
         }
         // ... do work ...
     }
@@ -707,9 +736,11 @@ answers that are not part of a cache key.
 
 ### Server-to-Client Notifications
 
+These calls reach sessions, that is, clients that started with `initialize`. For 2026-07-28 clients see [`subscriptions/listen`](#subscriptionslisten-2026-07-28).
+
 ```cpp
-// Send to a specific session
-auto notif = mcp::request::create_notification("resource_updated", {{"uri", "app://status"}});
+// Send to a specific session ("notifications/" is added to the name)
+auto notif = mcp::request::create_notification("resources/updated", {{"uri", "app://status"}});
 srv.send_request(session_id, notif);
 
 // Broadcast to all initialized sessions
@@ -721,7 +752,11 @@ auto sessions = srv.get_active_sessions();
 
 ## Client Usage
 
+Both clients speak the revisions up to 2025-11-25, not 2026-07-28.
+
 ### SSE Client
+
+This client uses the deprecated HTTP+SSE transport. A cpp-mcp server serves it only with `conf.enable_legacy_sse_transport = true`.
 
 ```cpp
 mcp::sse_client client("http://localhost:8080");
@@ -738,6 +773,8 @@ mcp::json content = client.read_resource("app://status");
 bool alive = client.ping();
 ```
 
+`initialize()` may be called again, after a success or a failure: it closes the current connection, which makes calls still waiting on it throw, and opens a new one. `set_auth_token()` and `set_header()` apply to the event stream and to every POST. A change, like one made with `set_timeout()`, takes effect from the next request or connection. Requests and notifications from the server are ignored.
+
 ### Stdio Client
 
 ```cpp
@@ -747,6 +784,8 @@ client.initialize("My Client", "1.0.0");
 mcp::json resources = client.list_resources();
 mcp::json result = client.call_tool("read_file", {{"path", "README.md"}});
 ```
+
+When the server process exits, waiting calls and later ones throw `mcp::mcp_exception` at once, and `is_running()` returns false; `initialize()` starts it again. Several threads may send requests at the same time. The client never changes the host's SIGPIPE handling. Destroying it makes the calls in flight throw, then stops the process. Requests from the server are ignored.
 
 ## TLS / HTTPS
 
@@ -759,6 +798,8 @@ openssl genrsa -out server.key.pem 2048
 openssl req -new -key server.key.pem -out server.csr.pem -subj "/CN=localhost"
 openssl x509 -req -in server.csr.pem -CA ca.cert.pem -CAkey ca.key.pem -CAcreateserial -out server.cert.pem -days 365 -sha256
 ```
+
+TLS needs a build with `-DMCP_SSL=ON`.
 
 ### HTTPS server
 
@@ -786,7 +827,7 @@ cmake --build build
 cd build && ctest --verbose
 ```
 
-Tests run on CI via GitHub Actions on every push and PR (Ubuntu and macOS).
+CI (GitHub Actions, Ubuntu and macOS) runs the tests on pushes and pull requests to `main` and `dev`.
 
 ## Adopters
 

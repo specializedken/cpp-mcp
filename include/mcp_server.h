@@ -53,6 +53,12 @@
 #ifndef MCP_SSE_KEEPALIVE_MS
 #define MCP_SSE_KEEPALIVE_MS 30000
 #endif
+// Longest string, in bytes, that is matched against a tool schema's "pattern";
+// a longer one fails validation. std::regex can recurse for every byte, so
+// raising this risks overflowing the stack of the thread that validates.
+#ifndef MCP_MAX_PATTERN_LENGTH
+#define MCP_MAX_PATTERN_LENGTH 1024
+#endif
 
 // How often a waiting SSE stream checks whether its client has gone away.
 #ifndef MCP_SSE_PEER_CHECK_MS
@@ -533,6 +539,30 @@ public:
         last_activity_ = std::chrono::steady_clock::now();
     }
 
+    // Marks a request of this session as in flight until the returned token
+    // and all its copies are gone. The session cannot expire meanwhile, and
+    // its idle time restarts when a token is released.
+    static std::shared_ptr<void> keep_active(std::shared_ptr<event_dispatcher> self) {
+        {
+            std::lock_guard<std::mutex> lk(self->m_);
+            ++self->active_requests_;
+        }
+        // The deleter also runs if this constructor throws.
+        return std::shared_ptr<void>(nullptr, [self](void*) {
+            std::lock_guard<std::mutex> lk(self->m_);
+            --self->active_requests_;
+            self->last_activity_ = std::chrono::steady_clock::now();
+        });
+    }
+
+    // True when nothing is in flight and the last activity is older than
+    // timeout.
+    bool idle_longer_than(std::chrono::steady_clock::duration timeout) const {
+        std::lock_guard<std::mutex> lk(m_);
+        return active_requests_ == 0 &&
+               std::chrono::steady_clock::now() - last_activity_ > timeout;
+    }
+
 private:
     void close_locked() {
         if (!closed_.exchange(true, std::memory_order_release)) {
@@ -550,6 +580,8 @@ private:
     // wait loop.
     bool finished_ = false;
     std::chrono::steady_clock::time_point last_activity_{std::chrono::steady_clock::now()};
+    // Requests in flight, counted by keep_active(). Guarded by m_.
+    size_t active_requests_ = 0;
 };
 
 /**
@@ -640,7 +672,11 @@ public:
         /** Maximum concurrent sessions (0 = unlimited) */
         unsigned int max_sessions{ MCP_MAX_SESSIONS };
 
-        /** Inactive session timeout in seconds (0 = disabled) */
+        /**
+         * Inactive session timeout in seconds (0 = disabled). A session with a
+         * request in flight does not expire; its idle time restarts when the
+         * request ends.
+         */
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
 
         /**
@@ -716,7 +752,7 @@ public:
          * client gets a diagnostic error instead); legacy ignores modern _meta
          * and serves every request by the legacy rules.
          */
-        protocol_eras protocol_eras{ protocol_eras::both };
+        mcp::protocol_eras protocol_eras{ mcp::protocol_eras::both };
 
         /**
          * Cache lifetime advertised on complete cacheable results (server/
@@ -1532,7 +1568,8 @@ private:
                                 const json& body,
                                 httplib::Response& res,
                                 const std::string& principal = {},
-                                const detail::state_caller& caller = {});
+                                const detail::state_caller& caller = {},
+                                const std::shared_ptr<void>& busy = {});
 
     // Returns a (status, message) pair if the request must be rejected, or
     // empty string in .second if the header is acceptable. Missing header is
@@ -1843,7 +1880,9 @@ private:
     std::map<std::string, session_open_principal_handler> session_open_handler_;
 
     // Close session
-    void close_session(const std::string& session_id);
+    // only_if_idle: expiry's variant, which leaves the session alone if it has
+    // a request in flight or was active within session_timeout_.
+    void close_session(const std::string& session_id, bool only_if_idle = false);
 };
 
 } // namespace mcp
