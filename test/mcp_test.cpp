@@ -3145,9 +3145,6 @@ TEST_F(ServerTest, SendProgress) {
 
 // ===========================================================================
 // SSE Client Integration (uses sse_client class)
-// NOTE: sse_client teardown has a known segfault in thread cleanup.
-// These tests are disabled by default until the SSE client is fixed.
-// Run with: --gtest_also_run_disabled_tests
 // ===========================================================================
 
 class SseClientTest : public ::testing::Test {
@@ -3174,8 +3171,7 @@ protected:
                                  {"text", "Hi " + args.value("name", "world")}}});
         });
 
-        srv_->start(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_TRUE(srv_->start(false));
 
         std::string url = "http://127.0.0.1:" + std::to_string(port_);
         client_ = std::make_unique<sse_client>(url);
@@ -3192,25 +3188,25 @@ protected:
     std::unique_ptr<sse_client> client_;
 };
 
-TEST_F(SseClientTest, DISABLED_InitializeAndPing) {
+TEST_F(SseClientTest, InitializeAndPing) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     EXPECT_TRUE(client_->ping());
 }
 
-TEST_F(SseClientTest, DISABLED_GetTools) {
+TEST_F(SseClientTest, GetTools) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     auto tools = client_->get_tools();
     ASSERT_EQ(tools.size(), 1);
     EXPECT_EQ(tools[0].name, "greet");
 }
 
-TEST_F(SseClientTest, DISABLED_CallTool) {
+TEST_F(SseClientTest, CallTool) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json result = client_->call_tool("greet", {{"name", "Alice"}});
     EXPECT_EQ(result["content"][0]["text"], "Hi Alice");
 }
 
-TEST_F(SseClientTest, DISABLED_ServerCapabilities) {
+TEST_F(SseClientTest, ServerCapabilities) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json caps = client_->get_server_capabilities();
     EXPECT_TRUE(caps.contains("tools"));
