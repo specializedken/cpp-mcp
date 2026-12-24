@@ -2464,6 +2464,76 @@ TEST_F(ServerTest, ToolCallEnforcesCommonJsonSchemaConstraints) {
     EXPECT_EQ(calls.load(), 1);
 }
 
+// std::regex recurses per input byte, so an unbounded string matched against a
+// "pattern" used to overflow the stack and take the whole process down.
+TEST_F(ServerTest, ToolCallRefusesStringTooLongForPatternMatching) {
+    tool patterned;
+    patterned.name = "patterned";
+    patterned.description = "Patterned input";
+    patterned.parameters_schema = {
+        {"type", "object"},
+        {"properties", {
+            {"word", {{"type", "string"}, {"pattern", "^(a|b)*$"}}},
+            {"text", {{"type", "string"}, {"pattern", "^(.|\\n)*$"}}},
+            {"negated", {{"not", {{"pattern", "^b"}}}}},
+            {"one", {{"oneOf", {{{"pattern", "^a"}}, {{"type", "string"}}}}}},
+            {"free", {{"type", "string"}}}
+        }}
+    };
+
+    std::atomic<int> calls{0};
+    srv_->register_tool(patterned,
+        [&calls](const json&, const std::string&) -> json {
+            ++calls;
+            return json::array({{{"type", "text"}, {"text", "ok"}}});
+        });
+
+    auto [sid, _] = mcp_initialize(*cli_);
+    int id = 70;
+    auto call = [&](const json& arguments) {
+        json request = {{"jsonrpc", "2.0"}, {"id", id++}, {"method", "tools/call"},
+                        {"params", {{"name", "patterned"},
+                                    {"arguments", arguments}}}};
+        return mcp_post(*cli_, "/mcp", request, sid);
+    };
+    auto expect_refused = [&](const char* key, size_t length) {
+        SCOPED_TRACE(std::string(key) + " of " + std::to_string(length));
+        auto res = call({{key, std::string(length, 'a')}});
+        ASSERT_EQ(res["_status"], 200);
+        EXPECT_TRUE(res["_body"]["result"]["isError"]);
+        const auto message =
+            res["_body"]["result"]["content"][0]["text"].get<std::string>();
+        EXPECT_NE(message.find(std::string("arguments.") + key + " is too long"),
+                  std::string::npos) << message;
+    };
+
+    const size_t limit = MCP_MAX_PATTERN_LENGTH;
+
+    expect_refused("word", 200000);
+    expect_refused("word", limit + 1);
+    expect_refused("text", limit + 1);
+    // A refusal must not read as a mismatch, which these two would accept.
+    expect_refused("negated", limit + 1);
+    expect_refused("one", limit + 1);
+    EXPECT_EQ(calls.load(), 0);
+
+    // The server survived, and strings at the limit are still matched.
+    auto at_limit = call({{"word", std::string(limit, 'a')},
+                          {"text", std::string(limit, '\n')}});
+    ASSERT_EQ(at_limit["_status"], 200);
+    EXPECT_FALSE(at_limit["_body"]["result"]["isError"]);
+    EXPECT_EQ(calls.load(), 1);
+
+    auto mismatch = call({{"word", std::string(limit - 1, 'a') + "c"}});
+    EXPECT_TRUE(mismatch["_body"]["result"]["isError"]);
+
+    // Without a pattern there is nothing to protect against.
+    auto unpatterned = call({{"free", std::string(200000, 'a')}});
+    ASSERT_EQ(unpatterned["_status"], 200);
+    EXPECT_FALSE(unpatterned["_body"]["result"]["isError"]);
+    EXPECT_EQ(calls.load(), 2);
+}
+
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
     tool no_args;
     no_args.name = "no_args";
