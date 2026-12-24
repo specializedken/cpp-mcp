@@ -123,7 +123,7 @@ mcp::server::configuration conf;
 conf.host = "0.0.0.0";
 conf.port = 8080;
 conf.max_sessions = 20;        // Override default
-conf.session_timeout = 60;     // 60s idle timeout
+conf.session_timeout = 60;     // 60s idle timeout (see below)
 conf.allowed_origins = {"http://localhost:3000"};  // exact Origin allowlist
 conf.allowed_hosts = {"api.example.com"};          // exact Host allowlist
 conf.max_request_body_size = 1024 * 1024;
@@ -144,6 +144,12 @@ srv.set_capabilities({
     {"logging", json::object()}
 });
 ```
+
+`session_timeout` counts idle time only. A session with a request in flight,
+including one still waiting for a pool thread, never expires, and its idle time
+restarts when the last request ends. A handler that never returns therefore
+keeps its session, and its `max_sessions` slot, until the client sends `DELETE`
+or the server stops; long handlers should poll `is_cancelled()`.
 
 ### Origin and Host rules
 
