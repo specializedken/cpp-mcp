@@ -1626,4 +1626,66 @@ TEST(ResourceConcurrency, ConcurrentReadsDuringFileRewrite) {
     EXPECT_FALSE(res.is_modified());
 }
 #endif
+
+TEST_F(LifecycleTest, HeadOnTheSseEndpointCreatesNoSession) {
+    // More than max_sessions, which is 2.
+    for (int i = 0; i < 5; ++i) {
+        auto head = cli->Head("/sse");
+        ASSERT_TRUE(head);
+        EXPECT_EQ(405, head->status);
+        EXPECT_EQ("GET, OPTIONS", head->get_header_value("Allow"));
+    }
+    EXPECT_TRUE(srv->get_sessions().empty());
+
+    sse_client client("http://127.0.0.1:" + std::to_string(conf.port));
+    client.set_timeout(2);
+    EXPECT_TRUE(client.initialize("after-head", "1"));
+}
+
+TEST_F(LifecycleTest, HeadIsSubjectToOriginAndAuthChecksFirst) {
+    auto foreign = cli->Head("/sse", {{"Origin", "http://evil.example"}});
+    ASSERT_TRUE(foreign);
+    EXPECT_EQ(403, foreign->status);
+
+    srv->set_auth_handler([](const std::string &, const std::string &) { return false; });
+    for (const char *path : {"/sse", "/mcp"}) {
+        auto head = cli->Head(path);
+        ASSERT_TRUE(head);
+        EXPECT_EQ(401, head->status) << path;
+    }
+}
+
+TEST_F(LifecycleTest, HeadDoesNotSupersedeTheLiveGetStream) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    auto dispatcher = server_test_access::dispatcher(*srv, sid);
+    const httplib::Headers headers = {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}};
+
+    std::promise<void> opened;
+    auto received = std::async(std::launch::async, [&] {
+        httplib::Client stream(conf.host, conf.port);
+        stream.set_read_timeout(3);
+        std::string text;
+        bool first = true;
+        stream.Get("/mcp", headers, [&](const char *data, size_t n) {
+            text.append(data, n);
+            if (first) {
+                first = false;
+                opened.set_value();
+            }
+            return text.find("after-head") == std::string::npos;
+        });
+        return text;
+    });
+    ASSERT_EQ(std::future_status::ready,
+              opened.get_future().wait_for(std::chrono::seconds(3)));
+
+    auto head = cli->Head("/mcp", headers);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(405, head->status);
+    EXPECT_EQ("GET, POST, DELETE, OPTIONS", head->get_header_value("Allow"));
+
+    ASSERT_TRUE(dispatcher->send_event("event: message\ndata: after-head\n\n"));
+    EXPECT_NE(std::string::npos, received.get().find("after-head"));
+}
 } // namespace

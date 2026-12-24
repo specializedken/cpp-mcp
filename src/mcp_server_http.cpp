@@ -983,6 +983,13 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
                           "Method not allowed: this server speaks 2026-07-28 only");
         return;
     }
+    // httplib routes HEAD here too. Attaching a stream for it would supersede
+    // the session's live one, and a HEAD reply is never streamed.
+    if (req.method == "HEAD") {
+        res.set_header("Allow", "GET, POST, DELETE, OPTIONS");
+        set_jsonrpc_error(res, 405, nullptr, error_code::invalid_request, "Method not allowed");
+        return;
+    }
 
     {
         std::string ver = !session_id.empty() ? session_protocol_version(session_id) : "";

@@ -20,6 +20,13 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
         reject_authorization(res, authorization.result);
         return;
     }
+    // httplib routes HEAD here too, and never runs a HEAD reply's content
+    // provider: the session it created would hold its slot with no stream.
+    if (req.method == "HEAD") {
+        res.set_header("Allow", "GET, OPTIONS");
+        set_jsonrpc_error(res, 405, nullptr, error_code::invalid_request, "Method not allowed");
+        return;
+    }
 
     reap_finished_sse_threads();
 
