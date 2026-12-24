@@ -154,7 +154,11 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
             
             return false;
         }
-    });
+    },
+    // The stream is the session, so the session ends however the response does.
+    // The provider alone cannot see to that: httplib does not call it again, or
+    // at all, once it has noticed that the peer is gone.
+    [this, session_id](bool) { close_session(session_id); });
 }
 
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {

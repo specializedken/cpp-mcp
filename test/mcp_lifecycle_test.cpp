@@ -5,6 +5,9 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1624,6 +1627,38 @@ TEST(ResourceConcurrency, ConcurrentReadsDuringFileRewrite) {
     EXPECT_EQ(0, reader_failures.load());
     EXPECT_EQ("v200", res.read()["text"]);
     EXPECT_FALSE(res.is_modified());
+}
+#endif
+
+#ifndef _WIN32
+// httplib checks the peer itself before asking for more of the stream, and does
+// not call the provider again when it is gone. A client that hangs up at once
+// used to keep its session, and the slot, for as long as the heartbeat ran.
+TEST_F(LifecycleTest, SseClientThatHangsUpAtOnceLeavesNoSession) {
+    srv->register_session_cleanup("test", [this](const std::string &id) {
+        std::lock_guard<std::mutex> lock(cleanup_mutex);
+        cleaned.push_back(id);
+        cleanup_cv.notify_all();
+    });
+    const size_t rounds = 5; // More than max_sessions, which is 2.
+    for (size_t i = 0; i < rounds; ++i) {
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_NE(-1, fd);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(static_cast<uint16_t>(conf.port));
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(0, connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)));
+        const std::string request = "GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        ASSERT_EQ(static_cast<ssize_t>(request.size()),
+                  send(fd, request.data(), request.size(), 0));
+        close(fd);
+
+        std::unique_lock<std::mutex> lock(cleanup_mutex);
+        ASSERT_TRUE(cleanup_cv.wait_for(lock, std::chrono::seconds(3),
+                                        [&] { return cleaned.size() == i + 1; }))
+            << "round " << i;
+    }
 }
 #endif
 
