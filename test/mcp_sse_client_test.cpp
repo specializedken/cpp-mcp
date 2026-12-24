@@ -7,7 +7,16 @@
 
 #include <gtest/gtest.h>
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <condition_variable>
 #include <deque>
 #include <future>
@@ -254,6 +263,48 @@ TEST(SseClientRegression, HeadersMayChangeWhileConnected) {
     }
     setter.join();
 }
+
+#ifndef _WIN32
+// httplib used to match the status line with std::regex, which recurses for
+// every byte: a hostile server could overflow the stack of the client's thread.
+TEST(SseClientRegression, SurvivesAnEnormousStatusLine) {
+    signal(SIGPIPE, SIG_IGN); // The client may hang up before all is sent.
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_NE(-1, listener);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    ASSERT_EQ(0, bind(listener, reinterpret_cast<sockaddr*>(&address), length));
+    ASSERT_EQ(0, listen(listener, 1));
+    ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length));
+
+    std::atomic<size_t> sent{0};
+    std::thread server([&] {
+        const int connection = accept(listener, nullptr, nullptr);
+        close(listener); // The client's retries are refused.
+        char request[4096];
+        if (recv(connection, request, sizeof(request), 0) > 0) {
+            const std::string reply = "HTTP/1.1 200 " + std::string(200000, 'x') +
+                                      "\r\nContent-Length: 0\r\n\r\n";
+            while (sent < reply.size()) {
+                const auto n = send(connection, reply.data() + sent, reply.size() - sent, 0);
+                if (n <= 0) {
+                    break;
+                }
+                sent += static_cast<size_t>(n);
+            }
+        }
+        close(connection);
+    });
+
+    sse_client client("http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)));
+    client.set_timeout(2);
+    EXPECT_FALSE(client.initialize("test", "1"));
+    server.join();
+    EXPECT_GT(sent.load(), 0u);
+}
+#endif
 
 TEST(SseClientRegression, DestructionDoesNotWaitOutTheStream) {
     FakeSseServer server;

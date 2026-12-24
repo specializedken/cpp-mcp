@@ -484,8 +484,7 @@ A modern request must carry:
 Header names are case-insensitive, values are not. A value that is not plain
 ASCII (or has leading or trailing whitespace, or looks like the sentinel) is
 sent as `=?base64?<Base64 of the UTF-8 value>?=`. Header values are compared
-exactly as sent: the vendored httplib no longer percent-decodes `mcp-*`
-headers. A repeated mirrored header is refused. A notification needs only
+exactly as sent, without percent-decoding. A repeated mirrored header is refused. A notification needs only
 the version header and gets `202` with no body.
 
 Status mapping:

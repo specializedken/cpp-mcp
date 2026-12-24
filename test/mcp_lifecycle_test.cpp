@@ -148,7 +148,7 @@ TEST_F(LifecycleTest, StopCleansEachSessionExactlyOnceAndCanRestart) {
     ASSERT_TRUE(b);
     const auto sid_a = a->get_header_value("Mcp-Session-Id");
     const auto sid_b = b->get_header_value("Mcp-Session-Id");
-    auto deleted = cli->Delete("/mcp", {{"Mcp-Session-Id", sid_a}});
+    auto deleted = cli->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", sid_a}});
     ASSERT_TRUE(deleted);
     EXPECT_EQ(200, deleted->status);
     srv->stop();
@@ -493,7 +493,7 @@ TEST_F(LifecycleTest, CleanupHookCanRequestStopFromHttpWorker) {
         } catch (const std::future_error &) {
         }
     });
-    auto deleted = cli->Delete("/mcp", {{"Mcp-Session-Id", sid}});
+    auto deleted = cli->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", sid}});
     ASSERT_TRUE(deleted);
     EXPECT_EQ(200, deleted->status);
     ASSERT_EQ(std::future_status::ready, returned_future.wait_for(std::chrono::seconds(3)));
@@ -549,7 +549,7 @@ TEST_F(LifecycleTest, OpenGetStreamKeepsIdleSessionAlive) {
     httplib::Client stream(conf.host, conf.port);
     stream.set_read_timeout(60);
     auto get = std::async(std::launch::async, [&] {
-        return stream.Get("/mcp", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}},
+        return stream.Get("/mcp", httplib::Headers{{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}},
                           [](const char *, size_t) { return true; });
     });
     // Far longer than the 1 s timeout, far shorter than the 30 s keepalive.
@@ -775,7 +775,7 @@ TEST_F(SessionExpiryTest, DeleteDuringACallStillClosesTheSession) {
     ASSERT_FALSE(sid.empty());
     auto call = post_async("/mcp", sid, rpc_request("expiry/hold"));
     ASSERT_TRUE(wait_entered(1));
-    auto deleted = cli->Delete("/mcp", {{"Mcp-Session-Id", sid}});
+    auto deleted = cli->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", sid}});
     ASSERT_TRUE(deleted);
     EXPECT_EQ(200, deleted->status);
     EXPECT_TRUE(cleaned_now(sid));
@@ -1678,7 +1678,7 @@ TEST_F(LifecycleTest, HeadOnTheSseEndpointCreatesNoSession) {
 }
 
 TEST_F(LifecycleTest, HeadIsSubjectToOriginAndAuthChecksFirst) {
-    auto foreign = cli->Head("/sse", {{"Origin", "http://evil.example"}});
+    auto foreign = cli->Head("/sse", httplib::Headers{{"Origin", "http://evil.example"}});
     ASSERT_TRUE(foreign);
     EXPECT_EQ(403, foreign->status);
 

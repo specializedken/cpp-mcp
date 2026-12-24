@@ -37,10 +37,10 @@
 #include "httplib.h"
 
 // ---------------------------------------------------------------------------
-// Vendored httplib: header values of mcp-* headers stay raw
+// Vendored httplib: header values stay raw (it percent-decoded them before 0.44)
 // ---------------------------------------------------------------------------
 
-TEST(VendoredHttplib, McpHeadersKeepRawValuesOthersAreDecoded) {
+TEST(VendoredHttplib, HeadersKeepRawValues) {
     httplib::Server svr;
     std::string mcp_name, mcp_param, proto, other;
     svr.Get("/h", [&](const httplib::Request& req, httplib::Response& res) {
@@ -58,7 +58,7 @@ TEST(VendoredHttplib, McpHeadersKeepRawValuesOthersAreDecoded) {
     httplib::Client cli("127.0.0.1", port);
     cli.set_connection_timeout(2);
     cli.set_read_timeout(5);
-    auto res = cli.Get("/h", {{"Mcp-Name", "100%25"},
+    auto res = cli.Get("/h", httplib::Headers{{"Mcp-Name", "100%25"},
                               {"Mcp-Param-X", "%65vil"},
                               {"MCP-Protocol-Version", "2026-07-28"},
                               {"X-Other", "a%20b"}});
@@ -68,7 +68,7 @@ TEST(VendoredHttplib, McpHeadersKeepRawValuesOthersAreDecoded) {
     EXPECT_EQ(mcp_name, "100%25");
     EXPECT_EQ(mcp_param, "%65vil");
     EXPECT_EQ(proto, "2026-07-28");
-    EXPECT_EQ(other, "a b");  // unrelated headers are still decoded
+    EXPECT_EQ(other, "a%20b");
 }
 
 using namespace mcp;
@@ -1453,13 +1453,13 @@ TEST_F(ModernHttpTest, GetAndDeleteAre405UnderTheModernEra) {
 
 TEST_F(ModernHttpTest, GetAndDeleteServeLegacySessionsOnlyUnderBoth) {
     start();
-    auto g = cli_->Get("/mcp", {{"Accept", "text/event-stream"}});
+    auto g = cli_->Get("/mcp", httplib::Headers{{"Accept", "text/event-stream"}});
     ASSERT_TRUE(g);
     EXPECT_EQ(g->status, 400);  // no session: unchanged
-    auto g2 = cli_->Get("/mcp", {{"Mcp-Session-Id", "nope"}});
+    auto g2 = cli_->Get("/mcp", httplib::Headers{{"Mcp-Session-Id", "nope"}});
     ASSERT_TRUE(g2);
     EXPECT_EQ(g2->status, 404);
-    auto d = cli_->Delete("/mcp", {{"Mcp-Session-Id", "nope"}});
+    auto d = cli_->Delete("/mcp", httplib::Headers{{"Mcp-Session-Id", "nope"}});
     ASSERT_TRUE(d);
     EXPECT_EQ(d->status, 404);
 }
@@ -1564,7 +1564,7 @@ TEST_F(ModernCorsTest, ModernResponsesExposeNoSessionId) {
 
 TEST_F(ModernCorsTest, ForeignOriginIsStill403) {
     start();
-    auto res = cli_->Options("/mcp", {{"Origin", "https://evil.example"},
+    auto res = cli_->Options("/mcp", httplib::Headers{{"Origin", "https://evil.example"},
                                       {"Access-Control-Request-Method", "POST"}});
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 403);
