@@ -254,7 +254,7 @@ srv.start_stdio();  // blocks until stdin closes or stop() is called
 `start_stdio()` reads newline-delimited JSON-RPC from stdin and writes replies to stdout. It returns when the input closes (EOF): every frame read so far is then processed and its reply written, so the half-close pattern (write, close stdin, read the answers) works. When `stop()` is called from another thread it returns promptly instead: queued-but-unstarted requests are dropped without answering, while running handlers finish and their replies still reach the wire. If the client has stopped reading stdout, `stop()` gives up on it after one second without progress and drops what is unwritten, so the last line may be cut short. A `start_stdio(in_fd, out_fd)` overload runs the same transport over explicit descriptors; the caller keeps ownership of both. See `examples/stdio_server_example.cpp`.
 
 - **stdout is the protocol pipe.** Only MCP messages are ever written there. The logger writes to stderr; keep all logging there, because anything else on stdout corrupts the pipe and crashes the client.
-- **SIGPIPE is the host's responsibility.** Ignore it or handle `EPIPE`; the library never installs signal handlers. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
+- **SIGPIPE must be ignored or handled by the host.** The library's own code installs no signal handler, but on POSIX systems the bundled cpp-httplib sets SIGPIPE to ignored for the whole process when an `mcp::server` is created. If you change that afterwards, handle `EPIPE` yourself. A write to a closed pipe is logged to stderr and the writer goes quiet for good.
 - **Validation matches the HTTP transports exactly** (the same `parse_jsonrpc_message` path): a malformed envelope gets the same JSON-RPC error HTTP would give — typically `-32600`, with its safe id preserved (null when the id itself is invalid; invalid `params` gives `-32602`) — broken JSON gets `-32700` with a null id, and the reader recovers and keeps serving. Notifications draw no response; client responses (a `result`/`error` without a `method`) are accepted and ignored.
 - **Requests are dispatched to the thread pool**, and replies go out as they become ready, not necessarily in request order. When the queue is full, the request is answered immediately with `-32603 "Server busy"` (the HTTP path answers `503 {"error":"Server busy"}` — a status stdio cannot express). Notifications are processed inline on the reading thread, so a slow notification handler delays reading, exactly as it delays the next request on an HTTP connection.
 - **Frame limits apply:** a line longer than `max_request_body_size` is discarded whole and answered with `-32600 "Payload too large"` (null id), keeping the next frame aligned; a frame nested deeper than `max_json_depth` is refused before parsing.
@@ -776,6 +776,8 @@ client.initialize("My Client", "1.0.0");
 mcp::json resources = client.list_resources();
 mcp::json result = client.call_tool("read_file", {{"path", "README.md"}});
 ```
+
+When the server process exits, waiting calls and later ones throw `mcp::mcp_exception` at once, and `is_running()` returns false; `initialize()` starts it again. Several threads may send requests at the same time. The client never changes the host's SIGPIPE handling. Destroying it makes the calls in flight throw, then stops the process. Requests from the server are ignored.
 
 ## TLS / HTTPS
 
