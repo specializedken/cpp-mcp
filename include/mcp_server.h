@@ -53,6 +53,12 @@
 #ifndef MCP_SSE_KEEPALIVE_MS
 #define MCP_SSE_KEEPALIVE_MS 30000
 #endif
+// Longest string, in bytes, that is matched against a tool schema's "pattern";
+// a longer one fails validation. std::regex can recurse for every byte, so
+// raising this risks overflowing the stack of the thread that validates.
+#ifndef MCP_MAX_PATTERN_LENGTH
+#define MCP_MAX_PATTERN_LENGTH 1024
+#endif
 
 // How often a waiting SSE stream checks whether its client has gone away.
 #ifndef MCP_SSE_PEER_CHECK_MS

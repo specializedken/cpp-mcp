@@ -51,8 +51,9 @@ cmake --build build
 | `MCP_MAX_SESSIONS` | `64` | Maximum concurrent sessions (0 = unlimited) |
 | `MCP_SESSION_TIMEOUT` | `300` | Inactive session timeout in seconds (0 = disabled) |
 | `MCP_SSE_KEEPALIVE_MS` | `30000` | SSE keepalive probe interval in milliseconds |
+| `MCP_MAX_PATTERN_LENGTH` | `1024` | Longest string, in bytes, matched against a tool schema's `pattern` |
 
-These can be overridden at build time (e.g. `-DMCP_MAX_SESSIONS=50`) or at runtime via the `server::configuration` struct.
+These can be overridden at build time (e.g. `-DMCP_MAX_SESSIONS=50`). The session settings can also be set at runtime via the `server::configuration` struct.
 
 ### Using as a Subdirectory
 
@@ -226,6 +227,8 @@ The server binds each session to the credentials that created it: later requests
 
 Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
 
+A string checked against `pattern` may be at most `MCP_MAX_PATTERN_LENGTH` bytes (1024 by default); a longer one is a validation error, even inside `not` or `oneOf`. The limit exists because `std::regex` can recurse for every byte it matches, and overflowing the stack kills the server. Strings without a `pattern` are not affected. Before raising the limit, check your patterns against your threads' stack size: each level of grouping costs more stack per byte, and sanitizer builds cost several times more. The limit does not protect against patterns that backtrack exponentially, so avoid those.
+
 ### Concurrency cap and socket timeouts
 
 `max_concurrent_calls` caps how many `tools/call`, `resources/read` and `prompts/get` requests may run at the same time (default 32; `0` means unlimited). A call that arrives over the cap is refused immediately with HTTP 503, a `Retry-After: 1` header and a JSON-RPC error body (`-32603 "Server busy"`) that keeps the request's id, so the client can retry. Other methods — `tools/list`, `ping`, notifications and the rest — are never capped. Keep the cap below `http_thread_pool_size`: each admitted call parks one HTTP worker for its whole run, so a cap at or above the worker count (or unlimited) lets slow calls occupy every worker and starve the uncapped methods; `start()` logs a warning when that happens. The cap bounds concurrency but does not move work off the worker threads — replies are synchronous JSON — so a busy server still needs enough workers for its cap plus its streams.
@@ -274,6 +277,7 @@ The secure defaults described below differ from earlier versions. If you upgrade
 - **An empty `allowed_origins` is no longer permissive.** Browsers talking to a loopback-bound server may still use loopback page Origins; every other Origin is refused unless listed. Restore the old behaviour with `allowed_origins = {"*"}`.
 - **`allowed_hosts` is new.** On a loopback bind it accepts only loopback Host names by default; on any other bind it is not checked. Set it explicitly for public deployments, or restore the old behaviour with `allowed_hosts = {"*"}`.
 - **`POST /mcp` now requires `Content-Type: application/json`** (415 otherwise) **and a spec-compliant `Accept` header** (406 if it does not offer both `application/json` and `text/event-stream`). Set `require_accept_header = false` for clients that omit `Accept`. The legacy `/message` endpoint checks the content type only.
+- **Long strings are refused where a `pattern` applies.** A tool argument longer than `MCP_MAX_PATTERN_LENGTH` (1024 bytes) that the input schema checks with `pattern` is now a validation error. Raise the limit at build time only as far as your thread stacks allow.
 - **Session limits moved:** `MCP_MAX_SESSIONS` defaults to 64 (was 10) and `MCP_SESSION_TIMEOUT` to 300 seconds (was 30).
 - **Sessions are bound to the credentials that created them.** With an auth handler configured, a request that names a session must present matching credentials; requests with other credentials are answered exactly like requests for unknown sessions (404, or an accepted 202 for legacy pings). The simple boolean handler from `set_auth_handler()` binds the literal token string, so a refreshed token no longer authorizes the session it replaced; use `set_detailed_auth_handler()` and return `auth_result::allow(principal)` to bind sessions to a stable principal instead.
 - **A handler can no longer set `resultType: "input_required"` itself.** A 2026-07-28 request whose handler returns it is answered `-32603`; throw `mcp::input_required` instead (see [Asking the client for input](#asking-the-client-for-input-2026-07-28)).

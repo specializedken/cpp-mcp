@@ -21,6 +21,13 @@ bool validate_schema_type(const mcp::json& schema,
                           const std::string& path,
                           std::string& error);
 
+// Thrown for a string too long to run a pattern on. It is not an ordinary
+// mismatch: "not" and "oneOf" would turn one of those into acceptance, so it
+// has to abandon the whole validation.
+struct pattern_input_too_long {
+    std::string message;
+};
+
 size_t utf8_code_point_count(const std::string& value) {
     size_t count = 0;
     for (unsigned char c : value) {
@@ -339,6 +346,13 @@ bool validate_schema_type(const mcp::json& schema,
                 error = path + " has invalid pattern schema";
                 return false;
             }
+            // libstdc++ matches recursively, so a long enough input overflows
+            // the stack. Refuse it before std::regex sees it.
+            if (string_value.size() > MCP_MAX_PATTERN_LENGTH) {
+                throw pattern_input_too_long{
+                    path + " is too long to check against the required pattern (limit " +
+                    std::to_string(MCP_MAX_PATTERN_LENGTH) + " bytes)"};
+            }
             try {
                 const std::regex pattern(schema["pattern"].get<std::string>());
                 if (!std::regex_search(string_value, pattern)) {
@@ -395,7 +409,12 @@ namespace detail {
 bool validate_tool_arguments(const mcp::json& schema,
                              const mcp::json& args,
                              std::string& error) {
-    return validate_schema_type(schema, args, "arguments", error);
+    try {
+        return validate_schema_type(schema, args, "arguments", error);
+    } catch (const pattern_input_too_long& refused) {
+        error = refused.message;
+        return false;
+    }
 }
 
 }  // namespace detail
