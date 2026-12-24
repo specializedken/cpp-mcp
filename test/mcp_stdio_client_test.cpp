@@ -177,6 +177,16 @@ TEST_F(StdioClientTest, PendingRequestFailsWhenTheServerExits) {
     EXPECT_EQ(0u, stdio_client_test_access::pending_count(*client));
 }
 
+// Each side numbers its own requests, so a server's request can carry the id of
+// one the client is waiting on.
+TEST_F(StdioClientTest, ServerRequestIsNotTakenForAReply) {
+    auto client = connect("ask-back");
+
+    const json result = client->send_request("tools/list").result;
+
+    EXPECT_EQ(true, result.value("answered", false)) << result.dump();
+}
+
 TEST_F(StdioClientTest, InitializeFailsPromptlyForAMissingCommand) {
     stdio_client client("/nonexistent/mcp-server");
     const auto start = std::chrono::steady_clock::now();

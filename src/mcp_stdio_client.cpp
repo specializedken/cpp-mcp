@@ -753,7 +753,7 @@ void stdio_client::read_thread_func() {
                         json message = json::parse(line);
                         
                         if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
+                            if (message.contains("id") && !message["id"].is_null() && !message.contains("method")) {
                                 // This is a response
                                 json id = message["id"];
                                 
@@ -874,7 +874,7 @@ void stdio_client::read_thread_func() {
                         json message = json::parse(line);
                         
                         if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
+                            if (message.contains("id") && !message["id"].is_null() && !message.contains("method")) {
                                 // This is a response
                                 json id = message["id"];
                                 

@@ -99,6 +99,14 @@ int main(int argc, char** argv) {
         // Writes to this process now fail while its stdout stays open
         close(STDIN_FILENO);
         linger();
+    } else if (mode == "ask-back") {
+        // Before answering, send a request of its own that has the same id
+        if (read_message(message)) {
+            std::cout << json{{"jsonrpc", "2.0"}, {"id", message["id"]}, {"method", "roots/list"}}.dump()
+                      << std::endl;
+            reply(message, {{"answered", true}});
+        }
+        read_message(message);
     } else if (mode == "stall") {
         linger();
     } else if (mode == "orphan") {
