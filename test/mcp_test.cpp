@@ -2744,6 +2744,47 @@ TEST_F(ServerTest, ToolCallRefusesUnsupportedSchemaDialects) {
     run_schema_cases(*srv_, *cli_, cases);
 }
 
+TEST_F(ServerTest, ToolCallEnforcesOrRefusesEveryAssertionKeyword) {
+    std::vector<schema_case> cases;
+    int n = 0;
+    auto add = [&](const json& schema, const json& value, const std::string& refusal) {
+        cases.push_back({"c" + std::to_string(n++), schema, value, refusal});
+    };
+
+    for (const char* keyword : {"$recursiveRef", "dependencies", "unevaluatedItems"}) {
+        const json schema = {{keyword, json::object()}};
+        const std::string refusal =
+            std::string("unsupported JSON Schema keyword '") + keyword + "'";
+        add(schema, "x", refusal);
+        add({{"not", schema}}, "x", refusal);
+    }
+
+    const json dependent = {{"dependentRequired", {{"card", {"cvc"}}}}};
+    add(dependent, {{"card", 1}, {"cvc", 2}}, "");
+    add(dependent, {{"cvc", 2}}, "");
+    add(dependent, "not an object", "");
+    add(dependent, {{"card", 1}},
+        "Missing required parameter 'cvc' (required with 'card')");
+    add({{"not", dependent}}, {{"card", 1}}, "");
+    for (const json& bad : {json(5), json{{"a", "b"}}, json{{"a", {1}}}}) {
+        add({{"not", {{"dependentRequired", bad}}}}, json::object(),
+            "has invalid dependentRequired schema");
+    }
+    add({{"minProperties", 1}}, json::object(), "has too few properties");
+    add({{"maxProperties", 0}}, {{"a", 1}}, "has too many properties");
+
+    // Annotations and extensions constrain nothing.
+    add({{"$comment", "c"}, {"$id", "urn:x"}, {"$anchor", "a"}, {"$defs", json::object()},
+         {"definitions", json::object()}, {"title", "t"}, {"description", "d"},
+         {"default", 1}, {"examples", {1}}, {"deprecated", true}, {"readOnly", true},
+         {"writeOnly", true}, {"format", "email"}, {"contentEncoding", "base64"},
+         {"contentMediaType", "text/plain"}, {"contentSchema", json::object()},
+         {"additionalItems", false}, {"x-vendor", "Name"}, {"x-anything", 5}},
+        "x", "");
+
+    run_schema_cases(*srv_, *cli_, cases);
+}
+
 TEST_F(ServerTest, NullArgumentsTreatedAsEmptyObject) {
     tool no_args;
     no_args.name = "no_args";

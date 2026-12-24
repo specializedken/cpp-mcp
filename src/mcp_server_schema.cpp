@@ -149,6 +149,15 @@ std::optional<std::regex> check_keyword_values(const mcp::json& schema,
         return v.is_boolean() || v.is_object();
     });
 
+    require("dependentRequired", [](const mcp::json& v) {
+        return v.is_object() && std::all_of(v.begin(), v.end(), [](const mcp::json& names) {
+            return names.is_array() &&
+                   std::all_of(names.begin(), names.end(), [](const mcp::json& name) {
+                       return name.is_string();
+                   });
+        });
+    });
+
     require("required", [](const mcp::json& v) { return v.is_array(); });
     if (schema.contains("required")) {
         for (const auto& required : schema["required"]) {
@@ -275,6 +284,22 @@ bool validate_object_schema(const mcp::json& schema,
         }
     }
 
+    if (schema.contains("dependentRequired")) {
+        for (const auto& [key, names] : schema["dependentRequired"].items()) {
+            if (!value.contains(key)) {
+                continue;
+            }
+            for (const auto& name : names) {
+                const auto needed = name.get<std::string>();
+                if (!value.contains(needed)) {
+                    error = "Missing required parameter '" + needed +
+                            "' (required with '" + key + "')";
+                    return false;
+                }
+            }
+        }
+    }
+
     if (schema.contains("properties")) {
         const auto& properties = schema["properties"];
         for (const auto& [key, property_schema] : properties.items()) {
@@ -327,10 +352,13 @@ bool validate_schema_type(const mcp::json& schema,
     // First, so that another dialect is reported as such, not by its keywords.
     check_dialect(schema, path);
 
-    static const std::array<const char*, 13> unsupported_keywords = {
-        "$ref", "$dynamicRef", "contains", "dependentSchemas", "else", "if",
-        "maxContains", "minContains", "patternProperties", "prefixItems",
-        "propertyNames", "then", "unevaluatedProperties"
+    // Keywords of 2020-12, draft-07 ("dependencies") and 2019-09
+    // ("$recursiveRef") that constrain values and are not implemented.
+    static const std::array<const char*, 16> unsupported_keywords = {
+        "$ref", "$dynamicRef", "$recursiveRef", "contains", "dependencies",
+        "dependentSchemas", "else", "if", "maxContains", "minContains",
+        "patternProperties", "prefixItems", "propertyNames", "then",
+        "unevaluatedItems", "unevaluatedProperties"
     };
     for (const char* keyword : unsupported_keywords) {
         if (schema.contains(keyword)) {
