@@ -174,4 +174,76 @@ TEST(SseClientRegression, AuthTokenAndCustomHeadersReachStreamAndPosts) {
     }
 }
 
+TEST(SseClientRegression, InitializeTwiceReplacesTheConnection) {
+    FakeSseServer server;
+    sse_client client(server.url());
+
+    ASSERT_TRUE(client.initialize("test", "1"));
+    ASSERT_TRUE(client.initialize("test", "1"));
+
+    EXPECT_EQ(2u, server.stream_requests().size());
+    EXPECT_TRUE(client.is_running());
+    EXPECT_TRUE(client.ping());
+}
+
+TEST(SseClientRegression, InitializeWorksAfterAFailedAttempt) {
+    FakeSseServer server;
+    sse_client client(server.url());
+    client.set_timeout(2);
+
+    server.refuse_streams(true);
+    EXPECT_FALSE(client.initialize("test", "1"));
+    EXPECT_FALSE(client.is_running());
+
+    server.refuse_streams(false);
+    ASSERT_TRUE(client.initialize("test", "1"));
+    EXPECT_TRUE(client.ping());
+}
+
+TEST(SseClientRegression, ReconnectingFailsRequestsStillWaiting) {
+    FakeSseServer server;
+    sse_client client(server.url());
+    client.set_timeout(20);
+    ASSERT_TRUE(client.initialize("test", "1"));
+
+    auto waiting = std::async(std::launch::async, [&] { client.send_request("hang"); });
+    ASSERT_TRUE(server.wait_for_hanging_request());
+
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(client.initialize("test", "1"));
+    EXPECT_THROW(waiting.get(), mcp_exception);
+    // Well short of the request timeout.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+    EXPECT_TRUE(client.ping());
+}
+
+TEST(SseClientRegression, HeadersMayChangeWhileConnected) {
+    FakeSseServer server;
+    sse_client client(server.url());
+
+    std::thread setter([&] {
+        for (int i = 0; i < 200; ++i) {
+            client.set_header("X-Count", std::to_string(i));
+            client.set_timeout(10 + i % 2);
+        }
+    });
+    // Each initialize() opens a new stream, which reads the headers.
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(client.initialize("test", "1"));
+        EXPECT_TRUE(client.ping());
+    }
+    setter.join();
+}
+
+TEST(SseClientRegression, DestructionDoesNotWaitOutTheStream) {
+    FakeSseServer server;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) {
+        sse_client client(server.url());
+        ASSERT_TRUE(client.initialize("test", "1"));
+    }
+    // The read timeout is 30 s.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+}
+
 } // namespace
